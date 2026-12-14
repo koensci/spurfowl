@@ -1,0 +1,1592 @@
+//! Comprehensive end-to-end synthetic WES test suite verifying every core `spurfowl` pillar:
+//! 1. `.sidx` padded-target + whole-genome competitive decoy (*PMS2* vs *PMS2CL* pseudogene protection)
+//! 2. Single-pass streaming PCR duplicate collapsing & UMI preservation
+//! 3. DNA-specific statistical models: zero A>G penalty, FFPE C>T `F1R2` bias, 8-oxoG G>T `F2R1` bias
+//! 4. Active-region local haplotype assembly + Pair-HMM: 2-bp MNV, 15-bp deletion, 36-bp ITD
+//! 5. Zero-FASTA GTF2.2 ORF / `c.` & `p.` HGVS / canonical ±1-2 bp splice-site / 50-nt EJC NMD
+//! 6. Paired Tumor-Normal somatic calling, focal Amp/HomDel CNV, MSI-High, TMB, Sex QC, & Microbial screen
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use tempfile::tempdir;
+use spurfowl_core::biomarkers::{compute_capture_qc, compute_msi, compute_tmb, infer_dna_sex};
+use spurfowl_core::cnv::{call_cnv_and_purity, CnvPonBaseline};
+use spurfowl_core::compare::{run_paired_somatic, PairedSomaticConfig, SomaticClass};
+use spurfowl_core::index::{build_index_from_memory, IndexBuildConfig, MmapIndex, TargetIntervalInput};
+use spurfowl_core::microbial::summarize_microbial;
+use spurfowl_core::orf::{CodingConsequence, OrfAnnotator};
+use spurfowl_core::pileup::{run_single_pass_profile, ProfileConfig};
+use spurfowl_core::seq::revcomp;
+use spurfowl_core::sann::{bind_sann_to_sidx, build_sann_from_files, BuildDbConfig, MmapAnn};
+use spurfowl_core::variants::{call_variants, CallingMode, VariantCallConfig};
+
+/// Deterministic LCG pseudo-random DNA generator (non-repetitive, high-complexity sequence).
+fn gen_dna(seed: u64, len: usize) -> Vec<u8> {
+    const BASES: [u8; 4] = *b"ACGT";
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        out.push(BASES[((s >> 33) & 3) as usize]);
+    }
+    out
+}
+
+fn write_pe_reads(
+    r1_w: &mut BufWriter<File>,
+    r2_w: &mut BufWriter<File>,
+    name: &str,
+    frag: &[u8],
+    read_len: usize,
+    is_f1r2: bool,
+    q_char: u8,
+) {
+    assert!(frag.len() >= read_len);
+    let left = &frag[..read_len];
+    let right_rc = revcomp(&frag[frag.len() - read_len..]);
+    let qual = vec![q_char; read_len];
+    let (s1, s2) = if is_f1r2 {
+        (left, right_rc.as_slice())
+    } else {
+        (right_rc.as_slice(), left)
+    };
+    writeln!(r1_w, "@{name}").unwrap();
+    r1_w.write_all(s1).unwrap();
+    writeln!(r1_w, "\n+").unwrap();
+    r1_w.write_all(&qual).unwrap();
+    writeln!(r1_w).unwrap();
+
+    writeln!(r2_w, "@{name}").unwrap();
+    r2_w.write_all(s2).unwrap();
+    writeln!(r2_w, "\n+").unwrap();
+    r2_w.write_all(&qual).unwrap();
+    writeln!(r2_w).unwrap();
+}
+
+/// Emit paired-end reads spanning a target region of `chrom_seq` with varied start positions
+/// (so each molecule has unique 5' coordinates and survives PCR deduplication).
+#[allow(clippy::too_many_arguments)]
+fn emit_uniform_pe_coverage(
+    r1_w: &mut BufWriter<File>,
+    r2_w: &mut BufWriter<File>,
+    prefix: &str,
+    chrom_seq: &[u8],
+    region_start0: usize,
+    region_end0: usize,
+    depth_pairs: usize,
+    read_len: usize,
+    frag_len: usize,
+    force_f1r2: Option<bool>,
+) {
+    let span = region_end0.saturating_sub(region_start0).max(1);
+    for i in 0..depth_pairs {
+        let offset = (i * 7) % span.max(1);
+        let s = (region_start0 + offset).min(chrom_seq.len().saturating_sub(frag_len));
+        let frag = &chrom_seq[s..s + frag_len];
+        let f1r2 = force_f1r2.unwrap_or(i % 2 == 0);
+        write_pe_reads(
+            r1_w,
+            r2_w,
+            &format!("{prefix}_{i}"),
+            frag,
+            read_len,
+            f1r2,
+            b'I', // Phred 40
+        );
+    }
+}
+
+#[test]
+fn test_spurfowl_end_to_end_wes_suite() {
+    let dir = tempdir().unwrap();
+
+    // --- 1. Build synthetic human-like genome with targets, pseudogene decoy, MSI tracts, and chrX/chrY ---
+    let mut chr1 = gen_dna(101, 25_000);
+    let mut chr7 = gen_dna(707, 15_000);
+    let chr17 = gen_dna(1717, 10_000);
+    let chrx = gen_dna(2323, 8_000);
+    let chry = gen_dna(2424, 8_000);
+
+    // Plant realistic non-repetitive coding exons on chr1 for gene `TEST1` (exon1: 1001..=1300, exon2: 2001..=2300)
+    // Start codon ATG at 1001..1003, deterministic non-stop high-complexity codons throughout exon1 & exon2
+    const SENSE_CODONS: [&[u8; 3]; 16] = [
+        b"GCT", b"GAC", b"GAA", b"TTC", b"GGT", b"CAC", b"ATC", b"AAG",
+        b"CTG", b"AAC", b"CCG", b"CAG", b"CGT", b"AGC", b"ACC", b"GTG",
+    ];
+    let mut clean_cds = Vec::new();
+    clean_cds.extend_from_slice(b"ATG");
+    let mut cseed = 424242u64;
+    for _ in 0..99 {
+        cseed = cseed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        clean_cds.extend_from_slice(SENSE_CODONS[((cseed >> 33) & 15) as usize]);
+    }
+    chr1[1000..1300].copy_from_slice(&clean_cds);
+    // Canonical donor splice site GT at 1301..1302 (+1/+2 downstream of exon1)
+    chr1[1300] = b'G';
+    chr1[1301] = b'T';
+    // Plant high-complexity coding codons in exon2
+    for pos in (2000..2300).step_by(3) {
+        cseed = cseed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        chr1[pos..pos + 3].copy_from_slice(SENSE_CODONS[((cseed >> 33) & 15) as usize]);
+    }
+    // Set specific reference bases at test positions inside exon1 (1-based):
+    // 1) pos 1061 (0-based 1060): A (will mutate A>G -> verify ZERO RNA-editing penalty!)
+    chr1[1060] = b'A';
+    // 2) pos 1091 (0-based 1090): C (FFPE F1R2-only C>T artifact -> must be filtered!)
+    chr1[1090] = b'C';
+    // 3) pos 1121 (0-based 1120): G (8-oxoG F2R1-only G>T artifact -> must be filtered!)
+    chr1[1120] = b'G';
+    // 4) pos 1151..1152 (0-based 1150..1152): GT (BRAF V600K style 2-bp MNV GT>AA!)
+    chr1[1150] = b'G';
+    chr1[1151] = b'T';
+    // 5) pos 1181 (0-based 1180): C (CAG -> TAG nonsense PTC >50nt upstream of exon1-exon2 EJC -> NMD!)
+    chr1[1180..1183].copy_from_slice(b"CAG");
+    // 6) pos 1241 (0-based 1240): G (shared germline het SNP G>A -> Germline in paired somatic!)
+    chr1[1240] = b'G';
+
+    // Plant PMS2 target on chr7 (1001..=1600) AND its 98%-identical off-target pseudogene PMS2CL at 10001..=10600!
+    let pms2_seq = chr7[1000..1600].to_vec();
+    let mut pms2cl_seq = pms2_seq.clone();
+    // 4 paralog-specific substitutions in PMS2CL
+    for &off in &[120usize, 240, 360, 480] {
+        pms2cl_seq[off] = match pms2cl_seq[off] {
+            b'A' => b'G',
+            b'G' => b'A',
+            b'C' => b'T',
+            _ => b'C',
+        };
+    }
+    chr7[10000..10600].copy_from_slice(&pms2cl_seq);
+
+    // Plant 6 informative 14-bp homopolymer MSI tracts on chr1 (targets spaced 1000 bp apart)
+    let mut msi_target_starts = Vec::new();
+    for m in 0..6 {
+        let base_s = 6000 + m * 1000;
+        msi_target_starts.push(base_s);
+        for k in 0..14 {
+            chr1[base_s + 150 + k] = b'A';
+        }
+    }
+
+    // Plant target intervals (capture BED):
+    // - TEST1 exon1 (chr1:1001-1300), exon2 (chr1:2001-2300)
+    // - EGFR-like exon for 15-bp deletion (chr1:3501-3900)
+    // - FLT3-like exon for 36-bp ITD (chr1:4701-5100)
+    // - 6 MSI targets (chr1:6001..11300)
+    // - CDKN2A (chr1:13001-13600, will be homozygously deleted in tumor!)
+    // - PMS2 (chr7:1001-1600; note PMS2CL at 10001-10600 is OUTSIDE capture BED!)
+    // - ERBB2 (chr17:1001-1600, will be focally amplified 6x in tumor!)
+    // - chrX non-PAR & chrY targets for Sex QC
+    let targets = vec![
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 1001, end_1based: 1300, gene_name: "TEST1".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 2001, end_1based: 2300, gene_name: "TEST1".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 3501, end_1based: 3900, gene_name: "EGFR".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 4701, end_1based: 5100, gene_name: "FLT3".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 6001, end_1based: 6300, gene_name: "MSI1".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 7001, end_1based: 7300, gene_name: "MSI2".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 8001, end_1based: 8300, gene_name: "MSI3".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 9001, end_1based: 9300, gene_name: "MSI4".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 10001, end_1based: 10300, gene_name: "MSI5".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 11001, end_1based: 11300, gene_name: "MSI6".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 13001, end_1based: 13600, gene_name: "CDKN2A".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 15001, end_1based: 15600, gene_name: "CTRL1".into() },
+        TargetIntervalInput { chrom: "chr1".into(), start_1based: 17001, end_1based: 17600, gene_name: "CTRL2".into() },
+        TargetIntervalInput { chrom: "chr7".into(), start_1based: 1001, end_1based: 1600, gene_name: "PMS2".into() },
+        TargetIntervalInput { chrom: "chr17".into(), start_1based: 1001, end_1based: 1600, gene_name: "ERBB2".into() },
+        TargetIntervalInput { chrom: "chr17".into(), start_1based: 4001, end_1based: 4600, gene_name: "CTRL17".into() },
+        TargetIntervalInput { chrom: "chrX".into(), start_1based: 1001, end_1based: 1600, gene_name: "DMD".into() },
+        TargetIntervalInput { chrom: "chrY".into(), start_1based: 1001, end_1based: 1600, gene_name: "SRY".into() },
+    ];
+
+    let chrom_seqs = vec![
+        ("chr1".to_owned(), chr1.clone()),
+        ("chr7".to_owned(), chr7.clone()),
+        ("chr17".to_owned(), chr17.clone()),
+        ("chrX".to_owned(), chrx.clone()),
+        ("chrY".to_owned(), chry.clone()),
+    ];
+
+    let sidx_path = dir.path().join("test.sidx");
+    let build_cfg = IndexBuildConfig {
+        minimizer_k: 17,
+        minimizer_w: 8,
+        target_pad_bp: 200,
+        enable_decoys: true,
+        decoy_min_hits: 2,
+        ..IndexBuildConfig::default()
+    };
+    let stats = build_index_from_memory(&chrom_seqs, &targets, &sidx_path, &build_cfg).unwrap();
+    assert!(stats.num_decoys >= 1, "PMS2CL competitive decoy must be automatically extracted");
+    assert!(stats.num_msi_loci >= 6, "All 6 planted MSI homopolymers must be indexed");
+
+    let idx = MmapIndex::open(&sidx_path).unwrap();
+    assert_eq!(idx.header().num_targets as usize, targets.len());
+
+    // --- 2. Write synthetic GTF2.2 for zero-FASTA ORF / HGVS / splice / NMD annotation ---
+    let gtf_path = dir.path().join("test.gtf");
+    {
+        let mut g = File::create(&gtf_path).unwrap();
+        writeln!(g, "chr1\tTEST\texon\t1001\t1300\t.\t+\t.\tgene_id \"G1\"; gene_name \"TEST1\"; transcript_id \"ENST0001\"; tag \"MANE_Select\";").unwrap();
+        writeln!(g, "chr1\tTEST\tCDS\t1001\t1300\t.\t+\t0\tgene_id \"G1\"; gene_name \"TEST1\"; transcript_id \"ENST0001\"; tag \"MANE_Select\";").unwrap();
+        writeln!(g, "chr1\tTEST\texon\t2001\t2300\t.\t+\t.\tgene_id \"G1\"; gene_name \"TEST1\"; transcript_id \"ENST0001\"; tag \"MANE_Select\";").unwrap();
+        writeln!(g, "chr1\tTEST\tCDS\t2001\t2300\t.\t+\t0\tgene_id \"G1\"; gene_name \"TEST1\"; transcript_id \"ENST0001\"; tag \"MANE_Select\";").unwrap();
+    }
+    let orf = OrfAnnotator::from_gtf(&gtf_path, &idx).unwrap();
+    assert_eq!(orf.num_coding_txs, 1);
+
+    // --- 3. Build `.sann` DB with microbial (Mycoplasma) track ---
+    let myco_fa = dir.path().join("myco.fa");
+    let myco_genome = gen_dna(99999, 6_000);
+    {
+        let mut f = File::create(&myco_fa).unwrap();
+        writeln!(f, ">Mycoplasma_hyorhinis").unwrap();
+        f.write_all(&myco_genome).unwrap();
+        writeln!(f).unwrap();
+    }
+    let manifest_path = dir.path().join("microbial.tsv");
+    {
+        let mut f = File::create(&manifest_path).unwrap();
+        writeln!(f, "Name\tCategory\tAccession\tFasta_Path").unwrap();
+        writeln!(f, "Mycoplasma_hyorhinis\tMycoplasma\tNC_014448\t{}", myco_fa.display()).unwrap();
+    }
+    let sann_path = dir.path().join("test.sann");
+    let db_cfg = BuildDbConfig {
+        sidx_path: Some(sidx_path.clone()),
+        microbial_manifest_path: Some(manifest_path),
+        microbial_stride_shift: 1, // 50% k-mer density for small synthetic genome
+        ..BuildDbConfig::default()
+    };
+    let db_stats = build_sann_from_files(&sann_path, &db_cfg).unwrap();
+    assert_eq!(db_stats.num_microbial_taxa, 1);
+    assert!(db_stats.num_microbial_kmers > 100);
+    let ann = MmapAnn::open(&sann_path).unwrap();
+    let binding = bind_sann_to_sidx(&ann, &idx);
+    assert_eq!(binding.ref_mismatches, 0);
+
+    // --- 4. Generate Paired Tumor & Normal FASTQs ---
+    let tumor_r1 = dir.path().join("tumor_R1.fq");
+    let tumor_r2 = dir.path().join("tumor_R2.fq");
+    let normal_r1 = dir.path().join("normal_R1.fq");
+    let normal_r2 = dir.path().join("normal_R2.fq");
+
+    let mut tr1 = BufWriter::new(File::create(&tumor_r1).unwrap());
+    let mut tr2 = BufWriter::new(File::create(&tumor_r2).unwrap());
+    let mut nr1 = BufWriter::new(File::create(&normal_r1).unwrap());
+    let mut nr2 = BufWriter::new(File::create(&normal_r2).unwrap());
+
+    let read_len = 100usize;
+    let frag_len = 170usize;
+
+    // 4a. Baseline diploid coverage on Normal (all targets including CDKN2A, ERBB2, PMS2, MSI, chrY)
+    for (ti, t) in targets.iter().enumerate() {
+        let cseq = match t.chrom.as_str() {
+            "chr1" => &chr1,
+            "chr7" => &chr7,
+            "chr17" => &chr17,
+            "chrX" => &chrx,
+            _ => &chry,
+        };
+        let s0 = (t.start_1based as usize).saturating_sub(50);
+        let e0 = (t.end_1based as usize).saturating_sub(120).max(s0 + 10);
+        emit_uniform_pe_coverage(&mut nr1, &mut nr2, &format!("N_T{ti}"), cseq, s0, e0, 60, read_len, frag_len, None);
+    }
+    // Shared germline het SNP on chr1:1241 (G>A) in Normal (~50% VAF)
+    let mut chr1_germ = chr1.clone();
+    chr1_germ[1240] = b'A';
+    emit_uniform_pe_coverage(&mut nr1, &mut nr2, "N_GERM", &chr1_germ, 1130, 1230, 40, read_len, frag_len, None);
+
+    // 4b. Tumor baseline coverage (CNV: CDKN2A HomDel = 0 reads; ERBB2 Amp = 6x reads!)
+    for (ti, t) in targets.iter().enumerate() {
+        if t.gene_name == "CDKN2A" {
+            continue; // Homozygous deletion!
+        }
+        let cseq = match t.chrom.as_str() {
+            "chr1" => &chr1,
+            "chr7" => &chr7,
+            "chr17" => &chr17,
+            "chrX" => &chrx,
+            _ => &chry,
+        };
+        let s0 = (t.start_1based as usize).saturating_sub(50);
+        let e0 = (t.end_1based as usize).saturating_sub(120).max(s0 + 10);
+        let n_pairs = if t.gene_name == "ERBB2" { 360 } else { 60 };
+        emit_uniform_pe_coverage(&mut tr1, &mut tr2, &format!("T_T{ti}"), cseq, s0, e0, n_pairs, read_len, frag_len, None);
+    }
+
+    // Inject 25 exact PCR duplicates of one fragment (must be collapsed!)
+    let dup_frag = &chr1[1020..1020 + frag_len];
+    for d in 0..25 {
+        write_pe_reads(&mut tr1, &mut tr2, &format!("T_DUP_{d}"), dup_frag, read_len, true, b'I');
+    }
+
+    // Inject off-target PMS2CL pseudogene reads into Tumor (must map to decoy & NOT call false SNPs in PMS2!)
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_PMS2CL", &chr7, 10020, 10420, 80, read_len, frag_len, None);
+
+    // Inject true somatic variants + germline SNP into Tumor:
+    // (1) True A>G SNV at chr1:1061 (balanced F1R2/F2R1 -> PASS, ZERO RNA-editing penalty!)
+    let mut chr1_ag = chr1.clone();
+    chr1_ag[1060] = b'G';
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_AG", &chr1_ag, 970, 1050, 36, read_len, frag_len, None);
+
+    // (2) FFPE C>T artifact at chr1:1091 (100% F1R2 -> MUST be flagged ORIENTATION_BIAS_FFPE!)
+    let mut chr1_ffpe = chr1.clone();
+    chr1_ffpe[1090] = b'T';
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_FFPE", &chr1_ffpe, 1000, 1080, 24, read_len, frag_len, Some(true));
+
+    // (3) 8-oxoG G>T artifact at chr1:1121 (100% F2R1 -> MUST be flagged ORIENTATION_BIAS_OXOG!)
+    let mut chr1_oxog = chr1.clone();
+    chr1_oxog[1120] = b'T';
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_OXOG", &chr1_oxog, 1030, 1110, 24, read_len, frag_len, Some(false));
+
+    // (4) BRAF V600K-like 2-bp MNV GT>AA at chr1:1151-1152 (active-region assembly!)
+    let mut chr1_mnv = chr1.clone();
+    chr1_mnv[1150] = b'A';
+    chr1_mnv[1151] = b'A';
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_MNV", &chr1_mnv, 1060, 1140, 36, read_len, frag_len, None);
+
+    // (5) Nonsense PTC CAG>TAG at chr1:1181 (NMD-sensitive >50nt before EJC! Centered so both strands cover 1180)
+    let mut chr1_ptc = chr1.clone();
+    chr1_ptc[1180] = b'T';
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_PTC", &chr1_ptc, 1050, 1140, 36, read_len, frag_len, None);
+
+    // (6) Shared germline SNP G>A at chr1:1241 in Tumor (must be classified Germline in paired somatic!)
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_GERM", &chr1_germ, 1110, 1200, 36, read_len, frag_len, None);
+
+    // (7) Canonical donor splice-site mutation +1G>A at chr1:1301 (inside ±200 bp padded target!)
+    let mut chr1_spl = chr1.clone();
+    chr1_spl[1300] = b'A';
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_SPL", &chr1_spl, 1210, 1290, 36, read_len, frag_len, None);
+
+    // (8) 15-bp EGFR ex19del-style deletion at chr1:3651..3665
+    let mut chr1_del15 = Vec::new();
+    chr1_del15.extend_from_slice(&chr1[..3650]);
+    chr1_del15.extend_from_slice(&chr1[3665..]);
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_DEL15", &chr1_del15, 3570, 3630, 36, read_len, frag_len, None);
+
+    // (9) 36-bp FLT3-ITD-style tandem duplication at chr1:4880
+    let mut chr1_itd = Vec::new();
+    chr1_itd.extend_from_slice(&chr1[..4880]);
+    chr1_itd.extend_from_slice(&chr1[4844..4880]); // 36 bp tandem dup
+    chr1_itd.extend_from_slice(&chr1[4880..]);
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_ITD36", &chr1_itd, 4790, 4870, 36, read_len, frag_len, None);
+
+    // (10) MSI-High somatic slippage contractions (-2 bp AND -4 bp A-homopolymer deletions,
+    //      creating >=3 repeat-length alleles per locus like real MMR-deficient tumors!)
+    for &base_s in &msi_target_starts[..4] {
+        let mut chr1_msi2 = Vec::new();
+        chr1_msi2.extend_from_slice(&chr1[..base_s + 150]);
+        chr1_msi2.extend_from_slice(&chr1[base_s + 152..]); // -2 bp contraction
+        emit_uniform_pe_coverage(&mut tr1, &mut tr2, &format!("T_MSI2_{base_s}"), &chr1_msi2, base_s + 60, base_s + 120, 22, read_len, frag_len, None);
+        let mut chr1_msi4 = Vec::new();
+        chr1_msi4.extend_from_slice(&chr1[..base_s + 150]);
+        chr1_msi4.extend_from_slice(&chr1[base_s + 154..]); // -4 bp contraction
+        emit_uniform_pe_coverage(&mut tr1, &mut tr2, &format!("T_MSI4_{base_s}"), &chr1_msi4, base_s + 60, base_s + 120, 22, read_len, frag_len, None);
+    }
+
+    // (11) Mycoplasma contamination reads (unmapped to human -> caught by microbial screen!)
+    emit_uniform_pe_coverage(&mut tr1, &mut tr2, "T_MYCO", &myco_genome, 100, 4500, 80, read_len, frag_len, None);
+
+    tr1.flush().unwrap();
+    tr2.flush().unwrap();
+    nr1.flush().unwrap();
+    nr2.flush().unwrap();
+    drop((tr1, tr2, nr1, nr2));
+
+    // --- 5. Run single-pass profiling on Tumor and Normal ---
+    let t_prof = run_single_pass_profile(
+        &idx,
+        Some(&ann),
+        Some(&binding),
+        &ProfileConfig {
+            r1: tumor_r1.clone(),
+            r2: Some(tumor_r2.clone()),
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+
+    let n_prof = run_single_pass_profile(
+        &idx,
+        Some(&ann),
+        Some(&binding),
+        &ProfileConfig {
+            r1: normal_r1.clone(),
+            r2: Some(normal_r2.clone()),
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Verify PCR duplicate collapsing caught our 24 duplicate copies!
+    assert!(t_prof.qc.duplicate_fragments >= 24, "Expected >=24 PCR duplicates collapsed, got {}", t_prof.qc.duplicate_fragments);
+    // Verify off-target PMS2CL reads were intercepted by the competitive decoy index!
+    assert!(t_prof.qc.off_target_decoy_fragments >= 50, "Expected PMS2CL reads intercepted as decoys, got {}", t_prof.qc.off_target_decoy_fragments);
+
+    // --- 6. Verify Single-Sample Tumor-Only Variants & DNA Artifact Models ---
+    let tumor_vars = call_variants(
+        &idx,
+        &t_prof,
+        Some(&ann),
+        Some(&binding),
+        Some(&orf),
+        &VariantCallConfig {
+            mode: CallingMode::TumorOnly,
+            ..VariantCallConfig::default()
+        },
+    );
+
+    // Check ZERO false-positive calls in PMS2 from PMS2CL pseudogene reads!
+    let pms2_fps: Vec<_> = tumor_vars.iter().filter(|v| v.chrom == "chr7" && v.is_pass()).collect();
+    assert!(pms2_fps.is_empty(), "PMS2CL decoy leaked false positives into PMS2: {pms2_fps:?}");
+
+    // Check A>G SNV at chr1:1061 is PASS (no RNA-editing penalty!)
+    let ag = tumor_vars.iter().find(|v| v.chrom == "chr1" && v.pos == 1061).expect("missing A>G SNV");
+    assert!(ag.is_pass(), "A>G DNA variant must NOT be penalized: {:?}", ag.filters);
+
+    // Check FFPE C>T artifact at chr1:1091 is flagged ORIENTATION_BIAS_FFPE!
+    let ffpe = tumor_vars.iter().find(|v| v.chrom == "chr1" && v.pos == 1091).expect("missing FFPE site");
+    assert!(ffpe.filters.contains(&"ORIENTATION_BIAS_FFPE"), "Expected ORIENTATION_BIAS_FFPE, got {:?}", ffpe.filters);
+
+    // Check 8-oxoG G>T artifact at chr1:1121 is flagged ORIENTATION_BIAS_OXOG!
+    let oxog = tumor_vars.iter().find(|v| v.chrom == "chr1" && v.pos == 1121).expect("missing oxoG site");
+    assert!(oxog.filters.contains(&"ORIENTATION_BIAS_OXOG"), "Expected ORIENTATION_BIAS_OXOG, got {:?}", oxog.filters);
+
+    // Check 2-bp MNV GT>AA at chr1:1151 is assembled as a single MNV!
+    let mnv = tumor_vars.iter().find(|v| v.chrom == "chr1" && v.pos == 1151 && v.var_type == "MNV").expect("missing assembled MNV GT>AA");
+    assert_eq!(mnv.ref_allele, "GT");
+    assert_eq!(mnv.alt_allele, "AA");
+    assert!(mnv.is_pass());
+
+    // Check Nonsense PTC at chr1:1181 is annotated Nonsense_PTC + NMD_Sensitive=true!
+    let ptc = tumor_vars.iter().find(|v| v.chrom == "chr1" && v.pos == 1181).expect("missing PTC");
+    assert_eq!(ptc.orf.consequence, CodingConsequence::NonsensePtc);
+    assert!(ptc.orf.is_nmd_sensitive);
+
+    // Check canonical splice-site +1G>A at chr1:1301 (in ±200 bp target padding!) is called & annotated!
+    let spl = tumor_vars.iter().find(|v| v.chrom == "chr1" && v.pos == 1301).expect("missing +1G>A splice variant");
+    assert!(spl.is_pass());
+    assert_eq!(spl.orf.consequence, CodingConsequence::SpliceSiteCanonical);
+
+    // Check 15-bp deletion at chr1:3650 is assembled!
+    let del15 = tumor_vars
+        .iter()
+        .find(|v| v.chrom == "chr1" && v.var_type == "DEL" && v.ref_allele.len() - v.alt_allele.len() == 15)
+        .expect("missing assembled 15-bp deletion");
+    assert!(del15.is_pass());
+
+    // Check 36-bp ITD at chr1:4344..4380 is rescued!
+    let itd36 = tumor_vars
+        .iter()
+        .find(|v| v.chrom == "chr1" && (v.var_type == "ITD" || v.var_type == "INS") && v.alt_allele.len().saturating_sub(v.ref_allele.len()) == 36)
+        .expect("missing rescued 36-bp ITD");
+    assert!(itd36.is_pass());
+
+    // --- 7. Verify Paired Tumor-Normal Somatic Calling, Focal CNV, MSI-High, TMB, Sex QC, Microbial ---
+    let paired = run_paired_somatic(
+        &idx,
+        "TUMOR",
+        &t_prof,
+        "NORMAL",
+        &n_prof,
+        Some(&ann),
+        Some(&binding),
+        Some(&orf),
+        &PairedSomaticConfig::default(),
+    );
+
+    // Shared germline SNP chr1:1241 must be classified Germline (NOT Somatic!)
+    let germ = paired.variants.iter().find(|v| v.base.pos == 1241).unwrap_or_else(|| {
+        let positions: Vec<_> = paired.variants.iter().map(|v| (v.base.chrom.as_str(), v.base.pos, v.base.alt_cnt, v.base.dp, v.somatic_class)).collect();
+        panic!("missing germline SNP 1241; paired variants = {positions:?}; t_dp={}", t_prof.depth_at(&idx, 0, 1241));
+    });
+    assert_eq!(germ.somatic_class, SomaticClass::Germline);
+
+    // True somatic A>G at chr1:1061 must be classified Somatic!
+    let som_ag = paired.variants.iter().find(|v| v.base.pos == 1061).expect("missing somatic A>G");
+    assert_eq!(som_ag.somatic_class, SomaticClass::Somatic);
+
+    // Focal CNV: ERBB2 Focal_Amp & CDKN2A Focal_HomDel!
+    assert!(
+        paired.cnv.focal_events.iter().any(|e| e.gene == "ERBB2" && e.event_type == "Focal_Amp"),
+        "Expected ERBB2 Focal_Amp, got {:?}",
+        paired.cnv.focal_events
+    );
+    assert!(
+        paired.cnv.focal_events.iter().any(|e| e.gene == "CDKN2A" && e.event_type == "Focal_HomDel"),
+        "Expected CDKN2A Focal_HomDel, got {:?}",
+        paired.cnv.focal_events
+    );
+
+    // Verify paired MSI-High (4 of 6 loci unstable -> 66.7% >= 10%!)
+    assert_eq!(paired.msi.status, "MSI_High", "Expected MSI_High, got {:?}", paired.msi);
+    assert!(paired.msi.unstable_loci >= 4);
+
+    // Verify TMB callable bases & non-zero somatic rate
+    assert!(paired.tmb.callable_core_bp > 1_000);
+    assert!(paired.tmb.pass_somatic_total >= 4);
+
+    // Verify DNA Sex QC (chrY covered -> XY_Male!)
+    let sex = infer_dna_sex(&idx, &t_prof, &tumor_vars);
+    assert_eq!(sex.inferred_sex, "XY_Male");
+
+    // Verify Capture QC metrics are well-formed
+    let cap_qc = compute_capture_qc(&idx, &t_prof, &tumor_vars);
+    assert!(cap_qc.mean_target_depth > 15.0);
+    assert!(cap_qc.on_target_pct > 50.0);
+
+    // Verify single-sample CNV + PoN API works cleanly
+    let pon = CnvPonBaseline::from_matched_normal(&idx, &n_prof);
+    let cnv_pon_rep = call_cnv_and_purity(&idx, &t_prof, Some(&pon));
+    assert!(!cnv_pon_rep.segments.is_empty());
+
+    // Verify TMB & MSI standalone helpers
+    let standalone_tmb = compute_tmb(&idx, &t_prof, None, &tumor_vars, 10, 10);
+    assert!(standalone_tmb.callable_core_bp > 1_000);
+    let standalone_msi = compute_msi(&idx, &t_prof.msi_counts, None, 15);
+    assert_eq!(standalone_msi.status, "MSI_High");
+
+    // Verify Mycoplasma contamination detected cleanly from unmapped reads!
+    let mrep = summarize_microbial(&ann, &t_prof.microbial_accum, t_prof.qc.total_fragments);
+    assert_eq!(mrep.mycoplasma_status, "Contaminated", "Expected Mycoplasma Contaminated, got {:?}", mrep);
+    let _ = Path::new("");
+}
+
+#[test]
+fn test_thread_determinism_1_vs_4() {
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(314159, 6_000);
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1001,
+        end_1based: 2000,
+        gene_name: "DET1".into(),
+    }];
+    let sidx = dir.path().join("det.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    let r1p = dir.path().join("r1.fq");
+    let r2p = dir.path().join("r2.fq");
+    let mut w1 = BufWriter::new(File::create(&r1p).unwrap());
+    let mut w2 = BufWriter::new(File::create(&r2p).unwrap());
+    emit_uniform_pe_coverage(&mut w1, &mut w2, "REF", &chr1, 950, 1800, 120, 100, 170, None);
+    let mut chr1_mut = chr1.clone();
+    chr1_mut[1400] = if chr1_mut[1400] == b'A' { b'G' } else { b'A' };
+    // Emit reads + intentional cross-chunk duplicates so ProfileConfig::default() wave sizes
+    // (different across -t 1 vs -t 4 vs -t 8!) are rigorously tested for exact bitwise determinism!
+    emit_uniform_pe_coverage(&mut w1, &mut w2, "REF", &chr1, 1280, 1380, 40, 100, 170, None);
+    emit_uniform_pe_coverage(&mut w1, &mut w2, "ALT", &chr1_mut, 1280, 1380, 40, 100, 170, None);
+    // Add duplicate fragments across chunk boundaries with slightly higher quality in later chunks
+    emit_uniform_pe_coverage(&mut w1, &mut w2, "DUP", &chr1_mut, 1280, 1380, 20, 100, 170, None);
+    w1.flush().unwrap();
+    w2.flush().unwrap();
+    drop((w1, w2));
+
+    let run_with_threads = |n_threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n_threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            // Deliberately use `ProfileConfig::default().chunks_per_wave` (which varies with n_threads!)
+            let p = run_single_pass_profile(
+                &idx,
+                None,
+                None,
+                &ProfileConfig {
+                    r1: r1p.clone(),
+                    r2: Some(r2p.clone()),
+                    chunk_size: 16,
+                    ..ProfileConfig::default()
+                },
+            )
+            .unwrap();
+            let v = call_variants(&idx, &p, None, None, None, &VariantCallConfig::default());
+            (p.target_depth, p.qc.duplicate_fragments, v.len(), v.first().map(|x| (x.pos, x.alt_cnt, x.dp)))
+        })
+    };
+
+    let r1_res = run_with_threads(1);
+    let r4_res = run_with_threads(4);
+    let r8_res = run_with_threads(8);
+    assert_eq!(r1_res, r4_res, "Results must be bit-for-bit identical across -t 1 and -t 4");
+    assert_eq!(r1_res, r8_res, "Results must be bit-for-bit identical across -t 1 and -t 8");
+}
+
+#[test]
+fn test_merged_exons_core_bitmap_excludes_intronic_gap() {
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(7777, 4_000);
+    // Two genes separated by only 150 bp (< 2*200 bp pad) -> merge into ONE padded target!
+    let targets = vec![
+        TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1001,
+            end_1based: 1200,
+            gene_name: "GENE_A".into(),
+        },
+        TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1351,
+            end_1based: 1550,
+            gene_name: "GENE_B".into(),
+        },
+    ];
+    let sidx = dir.path().join("merged.sidx");
+    let stats = build_index_from_memory(
+        &[("chr1".to_owned(), chr1)],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            target_pad_bp: 200,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.num_targets, 1, "Nearby exons should merge into 1 padded target");
+    assert_eq!(stats.num_core_intervals, 2, "Both gene core intervals must be preserved");
+    assert_eq!(stats.total_core_bp, 400, "Exact core_bp must exclude the 150-bp intronic gap");
+
+    let idx = MmapIndex::open(&sidx).unwrap();
+    assert!(idx.is_core_pos(0, 1100));
+    assert!(!idx.is_core_pos(0, 1275), "Intronic gap between merged exons must NOT be core!");
+    assert!(idx.is_core_pos(0, 1450));
+    assert!(!idx.is_core_pos(0, 900), "Upstream padding must NOT be core!");
+    let genes: Vec<&str> = idx.core_intervals().iter().map(|c| idx.str_of(c.gene_name)).collect();
+    assert_eq!(genes, vec!["GENE_A", "GENE_B"]);
+}
+
+#[test]
+fn test_rf_outie_rejected_and_concordant_decoy_pairing() {
+    use spurfowl_core::align::{align_paired_reads, AlignConfig, AlignScratch, PairedAlignOutcome};
+
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(8888, 6_000);
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1001,
+        end_1based: 2000,
+        gene_name: "G1".into(),
+    }];
+    let sidx = dir.path().join("rf.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+    let mut scratch = AlignScratch::new();
+    let cfg = AlignConfig::default();
+
+    // Construct an RF outie pair: rev mate at 1100..1200, fwd mate at 1200..1300 (pointing outward!)
+    let r1_fwd = &chr1[1200..1300];
+    let r2_rev_rc = revcomp(&chr1[1100..1200]);
+    let out = align_paired_reads(&idx, r1_fwd, &r2_rev_rc, &cfg, &mut scratch);
+    assert!(
+        !matches!(out, PairedAlignOutcome::Concordant { .. }),
+        "RF outie pair must NOT be accepted as concordant FR!"
+    );
+}
+
+#[test]
+fn test_phase2_minus_strand_hgvsc_and_stop_lost() {
+    let dir = tempdir().unwrap();
+    // Minus-strand transcript: exon 1001..1015 (15 bp = 5 codons on minus strand)
+    // Desired 5'->3' mRNA on minus strand: ATG GCT GAA CAG TAA (M A E Q *)
+    // Reverse-complement on genomic + strand (1001..1015):
+    //   RC("ATGGCTGAACAGTAA") = "TTACTGTTCAGCCAT"
+    let mut chr1 = gen_dna(5150, 3_000);
+    chr1[1000..1015].copy_from_slice(b"TTACTGTTCAGCCAT");
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1001,
+        end_1based: 1015,
+        gene_name: "MINUSG".into(),
+    }];
+    let sidx = dir.path().join("minus.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1)],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    // GENCODE-style GTF where CDS excludes stop_codon (stop_codon is a separate feature at 1001..1003!)
+    let gtf_path = dir.path().join("minus.gtf");
+    {
+        let mut g = File::create(&gtf_path).unwrap();
+        writeln!(g, "chr1\tTEST\texon\t1001\t1015\t.\t-\t.\tgene_id \"GM\"; gene_name \"MINUSG\"; transcript_id \"ENSTM1\";").unwrap();
+        writeln!(g, "chr1\tTEST\tCDS\t1004\t1015\t.\t-\t0\tgene_id \"GM\"; gene_name \"MINUSG\"; transcript_id \"ENSTM1\";").unwrap();
+        writeln!(g, "chr1\tTEST\tstop_codon\t1001\t1003\t.\t-\t0\tgene_id \"GM\"; gene_name \"MINUSG\"; transcript_id \"ENSTM1\";").unwrap();
+    }
+    let orf = OrfAnnotator::from_gtf(&gtf_path, &idx).unwrap();
+
+    // 1. StopLost at genomic pos 1003 (genomic A -> C => mRNA U -> G => TAA -> GAA = *5E!)
+    let stop_ann = orf.annotate(0, 1003, b"A", b"C");
+    assert_eq!(stop_ann.consequence, CodingConsequence::StopLost, "GENCODE stop_codon must classify StopLost, got {stop_ann:?}");
+    assert_eq!(stop_ann.hgvsp, "p.*5E");
+
+    // 2. Minus-strand insertion: VCF anchor at genomic pos 1009 (genomic C -> CAAA => RC is TTTG with anchor G at end!)
+    //    Genomic 1009 is mRNA c.7 (G in GAA). Inserted bases on minus strand are TTT immediately BEFORE c.7 => c.6_7insTTT!
+    let ins_ann = orf.annotate(0, 1009, b"C", b"CAAA");
+    assert_eq!(ins_ann.hgvsc, "c.6_7insTTT", "Minus-strand insertion c. HGVS mismatch: {ins_ann:?}");
+    assert_eq!(ins_ann.consequence, CodingConsequence::InframeIns);
+    assert_eq!(ins_ann.hgvsp, "p.A2_E3insF", "In-frame ins p. HGVS must use flanking residues: {ins_ann:?}");
+
+    // 3. Minus-strand 3-bp deletion: VCF anchor at genomic 1006, deleting 1007..1009 (genomic GTTC -> G)
+    let del_ann = orf.annotate(0, 1006, b"GTTC", b"G");
+    assert_eq!(del_ann.hgvsc, "c.7_9del", "Minus-strand deletion c. HGVS mismatch: {del_ann:?}");
+    assert_eq!(del_ann.consequence, CodingConsequence::InframeDel);
+    assert_eq!(del_ann.hgvsp, "p.E3del");
+}
+
+#[test]
+fn test_phase2_asymmetric_bait_strand_and_somatic_normal_indel_veto() {
+    use spurfowl_core::pileup::BgTileCounts;
+    use spurfowl_core::variants::{check_orientation_bias_with_bg, estimate_local_ref_strand, fisher_exact_two_sided};
+
+    // On a 100% F1R2 bait shoulder (bg = 80 F1R2, 0 F2R1), a true C>T variant with 20 F1R2, 0 F2R1
+    // matches the local REF background and MUST NOT be falsely flagged ORIENTATION_BIAS_FFPE!
+    let bg_skewed = BgTileCounts { fwd: 80, rev: 0, f1r2: 80, f2r1: 0 };
+    let (_, flt_skewed) = check_orientation_bias_with_bg(
+        b'C', b'T', 20, 0, bg_skewed, CallingMode::TumorOnly, 0.25, 0.01,
+    );
+    assert!(flt_skewed.is_none(), "Should NOT flag FFPE when local REF tile is equally skewed");
+
+    // Local REF strand baseline on 100% fwd bait shoulder protects both het AND hom variants from STRAND_BIAS!
+    let (rf, rr) = estimate_local_ref_strand(bg_skewed, 60, 20, 0);
+    assert_eq!((rf, rr), (60, 0));
+    assert_eq!(fisher_exact_two_sided(20, 0, rf, rr), 1.0);
+    // Homozygous 1/1 variant where alt_fwd == bg.fwd: falls back to total bg (80, 0), NOT 50/50!
+    let (rf_hom, rr_hom) = estimate_local_ref_strand(bg_skewed, 5, 80, 0);
+    assert_eq!((rf_hom, rr_hom), (5, 0));
+
+    // On a balanced tile (bg = 50 F1R2, 50 F2R1), an FFPE C>T artifact (15 F1R2, 0 F2R1) MUST be flagged!
+    let bg_bal = BgTileCounts { fwd: 50, rev: 50, f1r2: 50, f2r1: 50 };
+    let (_, flt_ffpe) = check_orientation_bias_with_bg(
+        b'C', b'T', 15, 0, bg_bal, CallingMode::TumorOnly, 0.15, 0.01,
+    );
+    assert_eq!(flt_ffpe, Some("ORIENTATION_BIAS_FFPE"));
+
+    // Paired tumor-normal somatic indel veto: a germline 6-bp deletion present at low support in Normal
+    // (even below normal assembly threshold!) MUST be vetoed via normal.indel_hints and NEVER called Somatic!
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(9191, 4_000);
+    let mut chr1_del = chr1.clone();
+    chr1_del.drain(1500..1506); // 6-bp deletion at genomic pos ~1500
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1200,
+        end_1based: 1800,
+        gene_name: "INDELG".into(),
+    }];
+    let sidx = dir.path().join("indel_veto.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    // Tumor: 50% VAF 6-bp del (25 REF + 25 DEL pairs)
+    let t_r1 = dir.path().join("t_r1.fq");
+    let t_r2 = dir.path().join("t_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&t_r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&t_r2).unwrap());
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "TR", &chr1, 1360, 1520, 25, 100, 170, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "TD", &chr1_del, 1360, 1520, 25, 100, 170, None);
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+    // Normal: 40 REF pairs + 2 DEL pairs (5% normal artifact/mosaic — below assembly min_alt=3, caught by indel_hints!)
+    let n_r1 = dir.path().join("n_r1.fq");
+    let n_r2 = dir.path().join("n_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&n_r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&n_r2).unwrap());
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "NR", &chr1, 1360, 1520, 40, 100, 170, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "ND", &chr1_del, 1420, 1480, 2, 100, 170, None);
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    let t_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: t_r1,
+            r2: Some(t_r2),
+            dedup: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let n_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: n_r1,
+            r2: Some(n_r2),
+            dedup: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let rep = run_paired_somatic(
+        &idx,
+        "T",
+        &t_prof,
+        "N",
+        &n_prof,
+        None,
+        None,
+        None,
+        &PairedSomaticConfig::default(),
+    );
+    let del_call = rep.variants.iter().find(|v| v.base.var_type == "DEL");
+    assert!(del_call.is_some(), "Tumor 6-bp DEL must be detected");
+    let del_call = del_call.unwrap();
+    assert_ne!(
+        del_call.somatic_class,
+        SomaticClass::Somatic,
+        "Deletion with matched-normal indel_hints support MUST be vetoed, got {del_call:?}"
+    );
+    assert!(del_call.normal_alt >= 2, "normal_alt should capture >=2 normal DEL reads, got {}", del_call.normal_alt);
+}
+
+#[test]
+fn test_phase3_sprof_roundtrip_and_mismatch_rejection() {
+    use spurfowl_core::sprof::{read_sprof, write_sprof};
+
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(3030, 4_000);
+    let mut chr1_mut = chr1.clone();
+    chr1_mut[1400] = if chr1[1400] == b'A' { b'G' } else { b'A' };
+
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1200,
+        end_1based: 1700,
+        gene_name: "TPG".into(),
+    }];
+    let sidx = dir.path().join("t1.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    // Build a second incompatible .sidx to verify header_crc32 mismatch rejection!
+    let sidx2 = dir.path().join("t2.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), gen_dna(4040, 4_000))],
+        &targets,
+        &sidx2,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx2 = MmapIndex::open(&sidx2).unwrap();
+
+    let r1 = dir.path().join("s_r1.fq");
+    let r2 = dir.path().join("s_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&r2).unwrap());
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "R", &chr1, 1280, 1520, 20, 100, 170, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "A", &chr1_mut, 1285, 1525, 20, 100, 170, None);
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    let prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1,
+            r2: Some(r2),
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+
+    let sprof_path = dir.path().join("sample.sprof");
+    write_sprof(&sprof_path, &idx, &prof).unwrap();
+    let reloaded = read_sprof(&sprof_path, &idx).unwrap();
+
+    assert_eq!(prof.target_depth, reloaded.target_depth);
+    assert_eq!(prof.target_read_counts, reloaded.target_read_counts);
+    assert_eq!(prof.target_base_counts, reloaded.target_base_counts);
+    assert_eq!(prof.alt_obs.len(), reloaded.alt_obs.len());
+    assert_eq!(prof.bg_tiles.len(), reloaded.bg_tiles.len());
+    assert_eq!(prof.qc.total_fragments, reloaded.qc.total_fragments);
+
+    let v1 = call_variants(&idx, &prof, None, None, None, &VariantCallConfig::default());
+    let v2 = call_variants(&idx, &reloaded, None, None, None, &VariantCallConfig::default());
+    assert_eq!(v1.len(), v2.len());
+    assert_eq!(v1[0].pos, v2[0].pos);
+    assert_eq!(v1[0].alt_cnt, v2[0].alt_cnt);
+
+    // Loading against a mismatched .sidx MUST error!
+    assert!(read_sprof(&sprof_path, &idx2).is_err());
+}
+
+#[test]
+fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_microbial_distinct() {
+    use rustc_hash::FxHashMap;
+    use spurfowl_core::biomarkers::{compute_msi, estimate_contamination};
+    use spurfowl_core::cnv::{call_cnv_and_purity_full, CnvState};
+    use spurfowl_core::fingerprint::{fingerprint_dna_sample, FingerprintStatus};
+    use spurfowl_core::microbial::{MicrobialAccum, MicrobialScreenIndex};
+    use spurfowl_core::pileup::{pack_genomic_key, MsiLocusCounts, ProfileResult, StreamQcStats, TrackedSiteCounts};
+    use spurfowl_core::sann::{bind_sann_to_sidx, build_sann_from_files, BuildDbConfig, MmapAnn};
+
+    let dir = tempdir().unwrap();
+    // 3 autosomes with 8 targets each (24 targets total) for purity-aware 40% CNV/cnLOH + ContEst + 2-line FP
+    let chr1 = gen_dna(101, 20_000);
+    let chr2 = gen_dna(202, 20_000);
+    let chr3 = gen_dna(303, 20_000);
+    let mut targets = Vec::new();
+    for (ci, cname) in ["chr1", "chr2", "chr3"].iter().enumerate() {
+        for t in 0..8u32 {
+            let s = 1000 + t * 2000;
+            targets.push(TargetIntervalInput {
+                chrom: (*cname).to_owned(),
+                start_1based: s,
+                end_1based: s + 499,
+                gene_name: format!("G{ci}_{t}"),
+            });
+        }
+    }
+    let sidx = dir.path().join("p3.sidx");
+    build_index_from_memory(
+        &[
+            ("chr1".to_owned(), chr1.clone()),
+            ("chr2".to_owned(), chr2.clone()),
+            ("chr3".to_owned(), chr3.clone()),
+        ],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+    let n_targets = idx.targets().len();
+
+    // 1. Purity-aware 40%-purity CNV & cnLOH test:
+    //    chr1: diploid (1,1) -> depth = 100 reads/target, BAF = 0.50
+    //    chr2: 40%-purity HemDel (1,0) -> depth = 80 reads/target (log2R = log2(0.8) = -0.32), BAF = 0.625
+    //    chr3: 40%-purity cnLOH (2,0)  -> depth = 100 reads/target (log2R = 0.0), BAF = 0.70
+    let mut norm_tracked = FxHashMap::default();
+    let mut tum_tracked = FxHashMap::default();
+    for t in idx.targets() {
+        for k in 0..2u32 {
+            let pos = t.core_start + 100 + k * 100;
+            let rb = idx.ref_base_at(t.chrom_id, pos).unwrap();
+            let ab = if rb == b'A' { b'G' } else { b'A' };
+            let gk = pack_genomic_key(t.chrom_id, pos);
+            norm_tracked.insert(gk, (rb, ab, TrackedSiteCounts { ref_cnt: 50, alt_cnt: 50, other_cnt: 0 }));
+            let (tr, ta) = match t.chrom_id {
+                0 => (50, 50), // Neutral BAF 0.50
+                1 => (38, 62), // 40%-purity HemDel BAF 0.62
+                _ => (30, 70), // 40%-purity cnLOH BAF 0.70
+            };
+            tum_tracked.insert(gk, (rb, ab, TrackedSiteCounts { ref_cnt: tr, alt_cnt: ta, other_cnt: 0 }));
+        }
+    }
+    let make_prof = |rc: Vec<u64>, tracked: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>| ProfileResult {
+        target_depth: vec![100u16; idx.header().total_padded_bp as usize],
+        depth_overflow: FxHashMap::default(),
+        alt_obs: FxHashMap::default(),
+        bg_tiles: Vec::new(),
+        bg_tile_offsets: vec![0; n_targets],
+        target_read_counts: rc,
+        target_base_counts: vec![100_000; n_targets],
+        assembled_variants: Vec::new(),
+        active_haplotypes: Vec::new(),
+        indel_hints: FxHashMap::default(),
+        tracked_sites: tracked,
+        msi_counts: vec![MsiLocusCounts::default(); idx.msi_loci().len()],
+        microbial_accum: MicrobialAccum::default(),
+        qc: StreamQcStats::default(),
+    };
+    let n_prof = make_prof(vec![100; n_targets], norm_tracked);
+    let mut t_rc = vec![100u64; n_targets];
+    for slot in t_rc.iter_mut().skip(8).take(8) {
+        *slot = 80; // 40% HemDel on chr2
+    }
+    let t_prof = make_prof(t_rc, tum_tracked);
+    let pon = spurfowl_core::cnv::CnvPonBaseline::from_matched_normal(&idx, &n_prof);
+    let cnv = call_cnv_and_purity_full(&idx, &t_prof, Some(&n_prof), Some(&pon), None, None);
+    assert!(
+        (0.30..=0.55).contains(&cnv.estimated_purity),
+        "Expected ~0.40 purity, got {:.2} (segs={:?})",
+        cnv.estimated_purity,
+        cnv.segments
+    );
+    let c2_state = cnv.segments.iter().find(|s| s.chrom == "chr2").unwrap().state;
+    let c3_state = cnv.segments.iter().find(|s| s.chrom == "chr3").unwrap().state;
+    assert_eq!(c2_state, CnvState::HemDel, "40%-purity chr2 HemDel must be called HemDel");
+    assert_eq!(c3_state, CnvState::CnLoh, "40%-purity chr3 cnLOH must be called cnLOH");
+
+    // 2. VerifyBamID 3-component contamination MLE + 2-line cell-line cross-contamination + distinct-kmer microbial test
+    let gnomad_tsv = dir.path().join("gnomad.tsv");
+    let fp_tsv = dir.path().join("fp.tsv");
+    let cl_meta = dir.path().join("meta.tsv");
+    let cl_gt = dir.path().join("gt.tsv");
+    let micro_fa_a = dir.path().join("myco_a.fa");
+    let micro_fa_b = dir.path().join("virus_b.fa");
+    let micro_man = dir.path().join("micro.tsv");
+    {
+        let mut gw = File::create(&gnomad_tsv).unwrap();
+        let mut fw = File::create(&fp_tsv).unwrap();
+        let mut cw = File::create(&cl_gt).unwrap();
+        writeln!(gw, "chrom\tpos\tref\talt\taf_popmax").unwrap();
+        writeln!(fw, "chrom\tpos\tref\talt\tmaf").unwrap();
+        writeln!(cw, "chrom\tpos\tref\talt\tACH-001\tACH-002\tACH-003").unwrap();
+        let mut snp_idx = 0usize;
+        for t in idx.targets() {
+            for k in 0..3u32 {
+                let pos = t.core_start + 50 + k * 80;
+                let rb = idx.ref_base_at(t.chrom_id, pos).unwrap() as char;
+                let ab = if rb == 'A' { 'G' } else { 'A' };
+                let cn = idx.chrom_name(t.chrom_id);
+                writeln!(gw, "{cn}\t{pos}\t{rb}\t{ab}\t0.40").unwrap();
+                writeln!(fw, "{cn}\t{pos}\t{rb}\t{ab}\t0.40").unwrap();
+                let ga = match snp_idx % 3 { 0 => 0, 1 => 2, _ => 1 };
+                let gb = match snp_idx % 3 { 0 => 2, 1 => 0, _ => 0 };
+                let gc = match snp_idx % 4 { 0 => 1, 1 => 1, 2 => 2, _ => 0 };
+                writeln!(cw, "{cn}\t{pos}\t{rb}\t{ab}\t{ga}\t{gb}\t{gc}").unwrap();
+                snp_idx += 1;
+            }
+        }
+        let mut mw = File::create(&cl_meta).unwrap();
+        writeln!(mw, "ModelID\tCellLineName\tPatientID\tOncotreeLineage").unwrap();
+        writeln!(mw, "ACH-001\tLINE_A\tPT-1\tLung").unwrap();
+        writeln!(mw, "ACH-002\tLINE_B\tPT-2\tBreast").unwrap();
+        writeln!(mw, "ACH-003\tLINE_C\tPT-3\tColon").unwrap();
+
+        let seq_a = gen_dna(55501, 2_000);
+        let seq_b = gen_dna(55502, 2_000);
+        let mut fa1 = File::create(&micro_fa_a).unwrap();
+        writeln!(fa1, ">myco1\n{}", std::str::from_utf8(&seq_a).unwrap()).unwrap();
+        let mut fa2 = File::create(&micro_fa_b).unwrap();
+        writeln!(fa2, ">vir1\n{}", std::str::from_utf8(&seq_b).unwrap()).unwrap();
+        let mut mm = File::create(&micro_man).unwrap();
+        writeln!(mm, "Name\tCategory\tAccession\tFasta_Path").unwrap();
+        writeln!(mm, "Mycoplasma_hyorhinis\tMycoplasma\tNC_014448\t{}", micro_fa_a.display()).unwrap();
+        writeln!(mm, "EBV\tVirus\tNC_007605\t{}", micro_fa_b.display()).unwrap();
+    }
+
+    let sann_path = dir.path().join("p3.sann");
+    build_sann_from_files(
+        &sann_path,
+        &BuildDbConfig {
+            sidx_path: Some(sidx.clone()),
+            gnomad_path: Some(gnomad_tsv),
+            fp_snps_path: Some(fp_tsv),
+            cell_lines_meta_path: Some(cl_meta),
+            cell_lines_gt_path: Some(cl_gt),
+            microbial_manifest_path: Some(micro_man),
+            microbial_stride_shift: 0, // dense k-mers for deterministic distinct-kmer test!
+            ..BuildDbConfig::default()
+        },
+    )
+    .unwrap();
+    let ann = MmapAnn::open(&sann_path).unwrap();
+    let binding = bind_sann_to_sidx(&ann, &idx);
+
+    // 2a. VerifyBamID 3-component MLE on 5% contamination across 72 homozygous REF SNPs (f=0.40):
+    //     HWE breakdown of contaminant at f=0.40: 36% hom-ref (0 alt), 48% het (2.5% alt -> 3/100), 16% hom-alt (5% alt -> 5/100)!
+    let mut contam_tracked = FxHashMap::default();
+    for (si, s) in ann.gnomad_snps().iter().enumerate() {
+        let tid = binding.ann_to_sidx[s.chrom_id as usize].unwrap();
+        let gk = pack_genomic_key(tid, s.pos);
+        let alt_c = match si % 25 {
+            0..=8 => 0,  // 36% contaminant HomRef
+            9..=20 => 3, // 48% contaminant Het (~2.5% minor)
+            _ => 5,      // 16% contaminant HomAlt (~5% minor)
+        };
+        contam_tracked.insert(
+            gk,
+            (
+                s.ref_base(),
+                s.alt_base(),
+                TrackedSiteCounts { ref_cnt: 100 - alt_c, alt_cnt: alt_c, other_cnt: 0 },
+            ),
+        );
+    }
+    let contam_prof = make_prof(vec![100; n_targets], contam_tracked);
+    let crep = estimate_contamination(&contam_prof, Some(&ann), Some(&binding));
+    assert!(
+        (0.038..=0.068).contains(&crep.estimated_alpha),
+        "VerifyBamID 3-component MLE should recover ~5% contamination, got {:?}",
+        crep
+    );
+
+    // 2b. 2-Line Cross-Contamination Mixture Deconvolution (80% LINE_A + 20% LINE_B):
+    let mut mix_tracked = FxHashMap::default();
+    for (si, fp) in ann.fp_snps().iter().enumerate() {
+        let tid = binding.ann_to_sidx[fp.chrom_id as usize].unwrap();
+        let gk = pack_genomic_key(tid, fp.pos);
+        // LINE_A dosage: 0, 1.0, 0.5; LINE_B dosage: 1.0, 0, 0
+        // 80% A + 20% B -> expected AF: 0.20, 0.80, 0.40!
+        let alt_c = match si % 3 {
+            0 => 20,
+            1 => 80,
+            _ => 40,
+        };
+        mix_tracked.insert(
+            gk,
+            (
+                fp.ref_base(),
+                fp.alt_base(),
+                TrackedSiteCounts { ref_cnt: 100 - alt_c, alt_cnt: alt_c, other_cnt: 0 },
+            ),
+        );
+    }
+    let mix_prof = make_prof(vec![100; n_targets], mix_tracked);
+    let fp_rep = fingerprint_dna_sample(&mix_prof, &ann, &binding, 10);
+    assert_eq!(
+        fp_rep.status,
+        FingerprintStatus::CrossContaminated,
+        "80/20 cell-line mixture must be flagged CrossContaminated, got {:?}",
+        fp_rep
+    );
+    let mcall = fp_rep.mixture_call.expect("mixture_call must be Some");
+    assert_eq!(mcall.primary_name, "LINE_A");
+    assert_eq!(mcall.contaminant_name, "LINE_B");
+    assert!(
+        (0.15..=0.25).contains(&mcall.contaminant_fraction),
+        "Expected ~0.20 contaminant fraction, got {}",
+        mcall.contaminant_fraction
+    );
+    assert!(mcall.delta_bic >= 20.0);
+
+    // 2b-ii. Novel primary patient tumor (uncorrelated with LINE_A/B/C) MUST be NovelOrUnlisted,
+    //        NEVER falsely flagged CrossContaminated!
+    let mut novel_tracked = FxHashMap::default();
+    for (si, fp) in ann.fp_snps().iter().enumerate() {
+        let tid = binding.ann_to_sidx[fp.chrom_id as usize].unwrap();
+        let gk = pack_genomic_key(tid, fp.pos);
+        // Uncorrelated pseudo-random diploid patient genotypes (0, 50, 100)
+        let alt_c = match (si.wrapping_mul(7) + 3) % 5 {
+            0 | 1 => 0,
+            2 | 3 => 50,
+            _ => 100,
+        };
+        novel_tracked.insert(
+            gk,
+            (
+                fp.ref_base(),
+                fp.alt_base(),
+                TrackedSiteCounts { ref_cnt: 100 - alt_c, alt_cnt: alt_c, other_cnt: 0 },
+            ),
+        );
+    }
+    let novel_prof = make_prof(vec![100; n_targets], novel_tracked);
+    let novel_fp = fingerprint_dna_sample(&novel_prof, &ann, &binding, 10);
+    assert_eq!(
+        novel_fp.status,
+        FingerprintStatus::NovelOrUnlisted,
+        "Primary patient sample must NOT be falsely flagged CrossContaminated, got {:?}",
+        novel_fp
+    );
+
+    // 2a-ii. High 20% cross-sample contamination (tests truncation-conditioned 3-component MLE at >15%!)
+    let mut contam20_tracked = FxHashMap::default();
+    for (si, s) in ann.gnomad_snps().iter().enumerate() {
+        let tid = binding.ann_to_sidx[s.chrom_id as usize].unwrap();
+        let gk = pack_genomic_key(tid, s.pos);
+        let alt_c = match si % 25 {
+            0..=8 => 0,   // 36% contaminant HomRef
+            9..=20 => 10, // 48% contaminant Het (~10% minor)
+            _ => 20,      // 16% contaminant HomAlt (~20% minor)
+        };
+        contam20_tracked.insert(
+            gk,
+            (
+                s.ref_base(),
+                s.alt_base(),
+                TrackedSiteCounts { ref_cnt: 100 - alt_c, alt_cnt: alt_c, other_cnt: 0 },
+            ),
+        );
+    }
+    let contam20_prof = make_prof(vec![100; n_targets], contam20_tracked);
+    let crep20 = estimate_contamination(&contam20_prof, Some(&ann), Some(&binding));
+    assert!(
+        (0.15..=0.25).contains(&crep20.estimated_alpha),
+        "Truncation-conditioned VerifyBamID MLE must recover ~20% contamination, got {:?}",
+        crep20
+    );
+
+    // 2c. Distinct-kmer microbial screening:
+    let mscreen = MicrobialScreenIndex::build(&ann).unwrap();
+    let seq_a = gen_dna(55501, 2_000);
+    let seq_b = gen_dna(55502, 2_000);
+    // Single 25-mer duplicated on BOTH R1 and R2 -> only 1 distinct k-mer -> MUST return None!
+    assert!(
+        mscreen.screen_fragment(&seq_a[100..125], Some(&seq_a[100..125])).is_none(),
+        "Overlapping R1+R2 hitting only 1 single k-mer must NOT trigger microbial hit!"
+    );
+    // 1 k-mer from taxon A + 1 k-mer from taxon B -> neither taxon has >=2 distinct k-mers -> MUST return None!
+    assert!(
+        mscreen.screen_fragment(&seq_a[100..125], Some(&seq_b[100..125])).is_none(),
+        "1+1 split tie across two taxa must NOT trigger microbial hit!"
+    );
+    // >=2 distinct k-mers from taxon A -> MUST detect taxon 0!
+    let hit = mscreen.screen_fragment(&seq_a[100..140], None);
+    assert!(hit.is_some() && hit.as_ref().unwrap().0 == 0 && hit.as_ref().unwrap().1.len() >= 2);
+
+    // 3. Paired TV-distance MSI on germline-polymorphic repeat:
+    //    If index has >= 1 MSI locus, verify TV distance catches a shift from (ref + ref-2) to (ref + ref-5)!
+    if !idx.msi_loci().is_empty() {
+        let ref_bp = (idx.msi_loci()[0].repeat_bp as usize).min(64);
+        let mut t_msi = vec![MsiLocusCounts::default(); idx.msi_loci().len()];
+        let mut n_msi = vec![MsiLocusCounts::default(); idx.msi_loci().len()];
+        n_msi[0].len_hist[ref_bp] = 25;
+        n_msi[0].len_hist[ref_bp.saturating_sub(2)] = 25;
+        n_msi[0].total_spanning = 50;
+        t_msi[0].len_hist[ref_bp] = 25;
+        t_msi[0].len_hist[ref_bp.saturating_sub(5)] = 25;
+        t_msi[0].total_spanning = 50;
+        let mrep = compute_msi(&idx, &t_msi, Some(&n_msi), 15);
+        assert_eq!(mrep.unstable_loci, 1, "Paired TV distance must catch shift at germline-polymorphic repeat!");
+    }
+}
+
+#[test]
+fn test_wave0_adapter_dovetail_and_polyg_trimming_end_to_end() {
+    use spurfowl_core::seq::revcomp;
+
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(77077, 4_000);
+    let mut chr1_snv = chr1.clone();
+    // Plant a true heterozygous SNV at 0-based index 1450 (1-based pos 1451)
+    chr1_snv[1450] = if chr1[1450] == b'C' { b'T' } else { b'C' };
+
+    let targets = vec![TargetIntervalInput {
+        chrom: "chr1".into(),
+        start_1based: 1200,
+        end_1based: 1800,
+        gene_name: "ADP1".into(),
+    }];
+    let sidx = dir.path().join("adp.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &targets,
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    let r1_path = dir.path().join("short_r1.fq");
+    let r2_path = dir.path().join("short_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&r1_path).unwrap());
+        let mut w2 = BufWriter::new(File::create(&r2_path).unwrap());
+        let truseq_stub = b"AGATCGGA"; // 8-bp Illumina TruSeq read-through stub!
+        let polyg_tail = b"GGGGGGGGGGGGGG"; // 14-bp NovaSeq 2-color poly-G tail!
+        // Emit 80 paired fragments covering [1360..1580]:
+        // - 50% REF, 50% SNV
+        // - Half are short 142-bp inserts with 8-bp TruSeq dovetail stubs (read length 150)
+        // - 10 fragments end with 14-bp poly-G tails
+        for i in 0..80usize {
+            let hap = if i % 2 == 0 { &chr1 } else { &chr1_snv };
+            let start = 1360 + (i % 45);
+            let f2r1 = (i / 2) % 2 == 1;
+            let (s1, s2) = if i < 40 {
+                // Short 142-bp biological insert + 8-bp TruSeq adapter stub on both R1 and R2!
+                let frag = &hap[start..start + 142];
+                let mut fwd = frag.to_vec();
+                fwd.extend_from_slice(truseq_stub);
+                let mut rev = revcomp(frag);
+                rev.extend_from_slice(truseq_stub);
+                if f2r1 { (rev, fwd) } else { (fwd, rev) }
+            } else if i < 50 {
+                // Normal 175-bp insert, with 14-bp 2-color poly-G dark-cycle tail appended to R1
+                let frag = &hap[start..start + 175];
+                let mut a = if f2r1 {
+                    revcomp(&frag[frag.len() - 136..])
+                } else {
+                    frag[..136].to_vec()
+                };
+                a.extend_from_slice(polyg_tail);
+                let b = if f2r1 {
+                    frag[..150].to_vec()
+                } else {
+                    revcomp(&frag[frag.len() - 150..])
+                };
+                (a, b)
+            } else {
+                // Clean 175-bp paired fragments
+                let frag = &hap[start..start + 175];
+                let fwd = frag[..150].to_vec();
+                let rev = revcomp(&frag[frag.len() - 150..]);
+                if f2r1 { (rev, fwd) } else { (fwd, rev) }
+            };
+            let q1 = "I".repeat(s1.len());
+            let q2 = "I".repeat(s2.len());
+            writeln!(w1, "@read_{i}\n{}\n+\n{q1}", std::str::from_utf8(&s1).unwrap()).unwrap();
+            writeln!(w2, "@read_{i}\n{}\n+\n{q2}", std::str::from_utf8(&s2).unwrap()).unwrap();
+        }
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    // 1. Default (`adapter_trim: true`): trims all 40 dovetail stubs + 10 poly-G tails, zero FP indels!
+    let prof_trim = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: r1_path.clone(),
+            r2: Some(r2_path.clone()),
+            dedup: false,
+            adapter_trim: true,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        prof_trim.qc.adapter_trimmed_fragments >= 40,
+        "Expected >=40 adapter/dovetail trimmed fragments, got {}",
+        prof_trim.qc.adapter_trimmed_fragments
+    );
+    assert!(
+        prof_trim.qc.polyg_trimmed_fragments >= 10,
+        "Expected >=10 poly-G trimmed fragments, got {}",
+        prof_trim.qc.polyg_trimmed_fragments
+    );
+    let calls = call_variants(&idx, &prof_trim, None, None, None, &VariantCallConfig::default());
+    let pass_calls: Vec<_> = calls.iter().filter(|v| v.is_pass()).collect();
+    assert_eq!(
+        pass_calls.len(),
+        1,
+        "Should call ONLY the planted true SNV with 0 adapter-stub FPs, got {pass_calls:?}"
+    );
+    assert_eq!(pass_calls[0].pos, 1451);
+    assert_eq!(pass_calls[0].var_type, "SNV");
+
+    // 2. Opt-out (`adapter_trim: false`): zero fragments trimmed!
+    let prof_notrim = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: r1_path,
+            r2: Some(r2_path),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(prof_notrim.qc.adapter_trimmed_fragments, 0);
+    assert_eq!(prof_notrim.qc.polyg_trimmed_fragments, 0);
+}
+
+#[test]
+fn test_stage4_matched_normal_haplotype_rescoring_clustered_germline_vs_somatic_indel() {
+    use spurfowl_core::sim::{apply_deletion, write_pe_fragment};
+
+    let dir = tempfile::tempdir().unwrap();
+    let seq = gen_dna(0x5746_4001, 8000);
+    let targets = vec![
+        TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1001,
+            end_1based: 2000,
+            gene_name: "GERM_CLUSTER".into(),
+        },
+        TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 3001,
+            end_1based: 4000,
+            gene_name: "SOM_NEAR_SNPS".into(),
+        },
+    ];
+    let sidx_path = dir.path().join("s4.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), seq.clone())],
+        &targets,
+        &sidx_path,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx_path).unwrap();
+
+    // Target 0: Complex GERMLINE haplotype (3 flanking SNPs + 6-bp deletion) present in BOTH Tumor and Normal!
+    let t0_ref = &seq[1000..2000];
+    let mut t0_germ = t0_ref.to_vec();
+    t0_germ[488] = if t0_germ[488] == b'A' { b'G' } else { b'A' };
+    t0_germ[494] = if t0_germ[494] == b'C' { b'T' } else { b'C' };
+    t0_germ[515] = if t0_germ[515] == b'G' { b'A' } else { b'G' };
+    let t0_germ_del = apply_deletion(&t0_germ, 500, 6);
+
+    // Target 1: 3 flanking GERMLINE SNPs present in BOTH Tumor and Normal, PLUS a TRUE SOMATIC 6-bp deletion ONLY in Tumor!
+    let t1_ref = &seq[3000..4000];
+    let mut t1_snps = t1_ref.to_vec();
+    t1_snps[488] = if t1_snps[488] == b'A' { b'G' } else { b'A' };
+    t1_snps[494] = if t1_snps[494] == b'C' { b'T' } else { b'C' };
+    t1_snps[515] = if t1_snps[515] == b'G' { b'A' } else { b'G' };
+    let t1_som_del = apply_deletion(&t1_snps, 500, 6);
+
+    let tr1 = dir.path().join("t1.fq");
+    let tr2 = dir.path().join("t2.fq");
+    let nr1 = dir.path().join("n1.fq");
+    let nr2 = dir.path().join("n2.fq");
+    {
+        let mut tw1 = BufWriter::new(File::create(&tr1).unwrap());
+        let mut tw2 = BufWriter::new(File::create(&tr2).unwrap());
+        let mut nw1 = BufWriter::new(File::create(&nr1).unwrap());
+        let mut nw2 = BufWriter::new(File::create(&nr2).unwrap());
+
+        for i in 0..40usize {
+            let off = 370 + (i * 5) % 140;
+            // Tumor: 50/50 germline complex indel on target 0; 50/50 somatic indel + flanking SNPs on target 1
+            write_pe_fragment(&mut tw1, &mut tw2, &format!("T0R_{i}"), &t0_ref[off..off + 240], 150, i % 2 == 0, b'I');
+            write_pe_fragment(&mut tw1, &mut tw2, &format!("T0A_{i}"), &t0_germ_del[off..off + 240], 150, i % 2 == 0, b'I');
+            write_pe_fragment(&mut tw1, &mut tw2, &format!("T1R_{i}"), &t1_snps[off..off + 240], 150, i % 2 == 0, b'I');
+            write_pe_fragment(&mut tw1, &mut tw2, &format!("T1A_{i}"), &t1_som_del[off..off + 240], 150, i % 2 == 0, b'I');
+
+            // Normal: same germline complex indel on target 0 (even at lower VAF ~15%!), ONLY flanking SNPs on target 1
+            write_pe_fragment(&mut nw1, &mut nw2, &format!("N0R_{i}"), &t0_ref[off..off + 240], 150, i % 2 == 0, b'I');
+            if i < 8 {
+                write_pe_fragment(&mut nw1, &mut nw2, &format!("N0A_{i}"), &t0_germ_del[off..off + 240], 150, i % 2 == 0, b'I');
+            }
+            write_pe_fragment(&mut nw1, &mut nw2, &format!("N1S_{i}"), &t1_snps[off..off + 240], 150, i % 2 == 0, b'I');
+        }
+    }
+
+    let mut t_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: tr1,
+            r2: Some(tr2),
+            dedup: false,
+            collect_active_haplotypes: true,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let probes = std::mem::take(&mut t_prof.active_haplotypes);
+    assert!(!probes.is_empty(), "Tumor pass should export non-SNV haplotype probes");
+
+    let n_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: nr1,
+            r2: Some(nr2),
+            dedup: false,
+            keep_singletons: true,
+            forced_haplotypes: probes,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+
+    let rep = run_paired_somatic(
+        &idx,
+        "TUM",
+        &t_prof,
+        "NORM",
+        &n_prof,
+        None,
+        None,
+        None,
+        &PairedSomaticConfig::default(),
+    );
+    let somatic_indels: Vec<_> = rep
+        .variants
+        .iter()
+        .filter(|v| v.somatic_class == SomaticClass::Somatic && v.base.var_type == "DEL")
+        .collect();
+    assert_eq!(
+        somatic_indels.len(),
+        1,
+        "Expected ONLY the true somatic DEL on target 1 (flanked by 3 germline SNPs!), got {somatic_indels:?}; all={:#?}",
+        rep.variants
+    );
+    assert!(
+        (3490..=3510).contains(&somatic_indels[0].base.pos),
+        "Somatic DEL should be near chr1:3500, got {}",
+        somatic_indels[0].base.pos
+    );
+    let germ_del = rep
+        .variants
+        .iter()
+        .find(|v| (1490..=1510).contains(&v.base.pos) && v.base.var_type == "DEL")
+        .expect("Target 0 germline DEL should be evaluated");
+    assert_ne!(
+        germ_del.somatic_class,
+        SomaticClass::Somatic,
+        "Clustered germline DEL must NOT be called Somatic, got {germ_del:?}"
+    );
+    assert!(
+        germ_del.normal_alt >= 4,
+        "Matched-normal Pair-HMM probe should detect germline DEL reads in Normal, got normal_alt={}",
+        germ_del.normal_alt
+    );
+}

@@ -1,0 +1,2493 @@
+//! Active-region local haplotype assembly & joint multi-haplotype banded Pair-HMM scoring
+//! for clinical-grade DNA indels (1–60+ bp, homopolymers, *EGFR* ex19del, *ERBB2* ex20ins,
+//! *CALR* 52 bp del, *FLT3*-ITD) and MNVs (*BRAF* V600K).
+//!
+//! Phase 2 hardened design:
+//! - Lossless `N`-base preservation via 4-bit quality sentinel (`q4 == 0 => 'N'`).
+//! - Fragment-level Pair-HMM likelihood aggregation (`frag_id`), eliminating R1/R2 overlap
+//!   double-counting on short-insert WES/FFPE/cfDNA libraries.
+//! - Per-variant overlapping local REF counting (strictly fragments spanning `[rel_pos, rel_pos+ref_len)`).
+//! - Global affine-gap Needleman-Wunsch haplotype decomposition (`diff_haplotypes_minimal`), cleanly
+//!   separating phased SNPs from indels and opposite-length indels, with per-indel left-alignment.
+//! - Strict `[win_s, win_e)` unclipped-start read slicing + dynamic Pair-HMM band sizing.
+//! - Per-tile `event_scale` applied only to `alt_count`/`bq_sum`/`mapq_sum` (unscaled strand/orient
+//!   counts for Fisher/binomial tests) + per-target arena quota preventing chromosome starvation.
+//! - Left-aligned `CigarIndelHint` + soft-clip ITD/del normal hints preserved across ALL tiles
+//!   (including 1-read tiles) for leak-free matched-normal somatic indel/ITD veto.
+
+use crate::align::{CigarOp, ReadAlignment};
+use crate::index::MmapIndex;
+use crate::seq::{base_to_2bit, decode_base_2bit, get_2bit_ascii, pack_2bit_append, unpack_2bit};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+/// Width of an active-region trigger tile in bp.
+pub const ACTIVE_TILE_BP: u32 = 200;
+/// Cap on event reads stored per active tile.
+pub const MAX_EVENT_READS_PER_TILE: usize = 96;
+/// Separate cap on supporting REF reads per active tile (never evicts event reads!).
+pub const MAX_REF_READS_PER_TILE: usize = 48;
+/// Cap on buffered reads per forced tumor-probe verification tile in Matched Normal.
+pub const MAX_FORCED_READS_PER_TILE: usize = 128;
+/// Per-target byte-arena ceiling (2 MB) preventing coordinate-sorted FASTQs from starving later chroms.
+pub const MAX_TARGET_ARENA_BYTES: usize = 2 * 1024 * 1024;
+/// Global hard ceiling on total active-region byte-arena RAM across a whole human WES (192 MB).
+pub const MAX_GLOBAL_ARENA_BYTES: usize = 192 * 1024 * 1024;
+/// Cap on distinct CIGAR indel hints stored per tile.
+const MAX_CIGAR_HINTS_PER_TILE: usize = 64;
+/// Cooldown (blocked writes) between cold-tile eviction sweeps when the arena stays saturated.
+const EVICTION_COOLDOWN_WRITES: u32 = 8_192;
+
+/// Compact 24-byte metadata header pointing into `ActiveTileBuffer::arena`.
+#[derive(Copy, Clone, Debug)]
+pub struct CompactReadMeta {
+    pub local_start: u32,
+    pub arena_off: u32,
+    /// Monotonic per-fragment identifier so overlapping R1/R2 mates aggregate likelihoods once per molecule.
+    pub frag_id: u32,
+    pub seq_len: u16,
+    pub left_clip: u16,
+    pub right_clip: u16,
+    pub tile_idx: u16,
+    pub mapq: u8,
+    /// Bit 0: `is_rc`, Bit 1: `is_f1r2`, Bit 2: `is_paired`, Bit 3: `is_event_read`.
+    pub flags: u8,
+}
+
+impl CompactReadMeta {
+    #[inline]
+    pub const fn is_rc(self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    #[inline]
+    pub const fn is_f1r2(self) -> bool {
+        (self.flags & 2) != 0
+    }
+
+    #[inline]
+    pub const fn is_paired(self) -> bool {
+        (self.flags & 4) != 0
+    }
+
+    #[inline]
+    pub const fn is_event(self) -> bool {
+        (self.flags & 8) != 0
+    }
+
+    /// Unpack sequence & quality together, restoring `b'N'` wherever `q4 == 0`.
+    fn unpack_seq_qual(self, arena: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let n = self.seq_len as usize;
+        let s_bytes = n.div_ceil(4);
+        let off = self.arena_off as usize;
+        let mut seq = unpack_2bit(&arena[off..off + s_bytes], 0, n);
+        let q_off = off + s_bytes;
+        let mut qual = Vec::with_capacity(n);
+        for (i, sb) in seq.iter_mut().enumerate().take(n) {
+            let byte = arena[q_off + (i >> 1)];
+            let q4 = if (i & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+            if q4 == 0 {
+                *sb = b'N';
+                qual.push(2);
+            } else {
+                qual.push((q4 * 3).max(6));
+            }
+        }
+        (seq, qual)
+    }
+}
+
+/// Direct CIGAR indel hint collected during streaming to seed candidate haplotypes AND preserve
+/// exact 1-read matched-normal indel counts for paired somatic veto.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct CigarIndelHint {
+    pub local_pos: u32,
+    pub ref_del_len: u16,
+    pub ins_seq: Vec<u8>,
+}
+
+/// Compact genomic indel-hint key `(chrom_id, genomic_pos_div8, delta_len_signed)` for matched-normal
+/// 1-read somatic indel/ITD veto (left-aligned coordinates with ±8 bp neighbor bin summation).
+pub type NormalIndelHintKey = (u32, u32, i16);
+
+#[inline]
+pub const fn pack_normal_indel_hint_key(chrom_id: u32, pos: u32, delta_len: i16) -> NormalIndelHintKey {
+    (chrom_id, pos / 8, delta_len)
+}
+
+/// Flat-arena buffered state for one triggered active tile `(target_id, tile_idx)`.
+#[derive(Default)]
+pub struct ActiveTileBuffer {
+    pub event_reads: u32,
+    pub ref_reads_stored: u32,
+    pub total_tile_reads: u32,
+    pub reads: Vec<CompactReadMeta>,
+    pub arena: Vec<u8>,
+    pub cigar_hints: FxHashMap<CigarIndelHint, u32>,
+}
+
+impl ActiveTileBuffer {
+    #[allow(clippy::too_many_arguments)]
+    fn push_read(
+        &mut self,
+        frag_id: u32,
+        tile_idx: u16,
+        local_start: u32,
+        seq_fwd_ref: &[u8],
+        qual_fwd_ref: &[u8],
+        mapq: u8,
+        is_rc: bool,
+        is_f1r2: bool,
+        is_paired: bool,
+        is_event: bool,
+        left_clip: u16,
+        right_clip: u16,
+    ) -> usize {
+        let before = self.arena.len();
+        let arena_off = before as u32;
+        pack_2bit_append(seq_fwd_ref, &mut self.arena);
+        let q_bytes = qual_fwd_ref.len().div_ceil(2);
+        self.arena.reserve(q_bytes);
+        let mut i = 0usize;
+        while i < qual_fwd_ref.len() {
+            // Preserve `b'N'` using `q4 == 0` sentinel; valid ACGT bases use `1..=15`.
+            let q0 = if base_to_2bit(seq_fwd_ref[i]) >= 4 {
+                0u8
+            } else {
+                (qual_fwd_ref[i].saturating_sub(33) / 3).clamp(1, 15)
+            };
+            let q1 = if i + 1 < qual_fwd_ref.len() {
+                if base_to_2bit(seq_fwd_ref[i + 1]) >= 4 {
+                    0u8
+                } else {
+                    (qual_fwd_ref[i + 1].saturating_sub(33) / 3).clamp(1, 15)
+                }
+            } else {
+                0u8
+            };
+            self.arena.push(q0 | (q1 << 4));
+            i += 2;
+        }
+        let flags = (is_rc as u8)
+            | ((is_f1r2 as u8) << 1)
+            | ((is_paired as u8) << 2)
+            | ((is_event as u8) << 3);
+        self.reads.push(CompactReadMeta {
+            local_start,
+            arena_off,
+            frag_id,
+            seq_len: seq_fwd_ref.len() as u16,
+            left_clip,
+            right_clip,
+            tile_idx,
+            mapq,
+            flags,
+        });
+        self.arena.len() - before
+    }
+}
+
+/// Compact winning tumor non-SNV haplotype exported from the Tumor pass of `spurfowl somatic`
+/// so Matched Normal buffers reads over that tile and re-scores them with Pair-HMM against
+/// the exact phased tumor haplotype (Mutect2-style matched-normal haplotype verification).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TumorHaplotypeProbe {
+    pub target_id: u32,
+    pub win_s: u32,
+    pub win_e: u32,
+    pub alt_hap: Vec<u8>,
+}
+
+/// Synthesize fallback `TumorHaplotypeProbe`s from assembled non-SNV variants when running
+/// `spurfowl somatic` from a `.sprof` checkpoint (which does not persist full haplotype sequences).
+pub fn synthesize_probes_from_assembled(
+    idx: &MmapIndex,
+    variants: &[AssembledVariant],
+) -> Vec<TumorHaplotypeProbe> {
+    let mut probes: Vec<TumorHaplotypeProbe> = Vec::new();
+    let targets = idx.targets();
+    for av in variants {
+        if av.ref_allele.len() == 1 && av.alt_allele.len() == 1 {
+            continue;
+        }
+        let Some(t) = targets.get(av.target_id as usize) else {
+            continue;
+        };
+        if av.pos < t.padded_start {
+            continue;
+        }
+        let local = av.pos - t.padded_start;
+        if local >= t.seq_len {
+            continue;
+        }
+        let tile = local / ACTIVE_TILE_BP;
+        let win_s = (tile * ACTIVE_TILE_BP).saturating_sub(80);
+        let win_e = ((tile + 1) * ACTIVE_TILE_BP + 160).min(t.seq_len);
+        if win_e <= win_s + 40 || local < win_s {
+            continue;
+        }
+        let rel = (local - win_s) as usize;
+        let del_end = rel + av.ref_allele.len();
+        let win_len = (win_e - win_s) as usize;
+        if del_end > win_len {
+            continue;
+        }
+        let mut alt_hap = Vec::with_capacity(win_len + av.alt_allele.len());
+        for off in win_s..win_s + rel as u32 {
+            alt_hap.push(get_2bit_ascii(idx.target_seq_2bit(), t.seq_offset + off as u64));
+        }
+        alt_hap.extend_from_slice(&av.alt_allele);
+        for off in (win_s + del_end as u32)..win_e {
+            alt_hap.push(get_2bit_ascii(idx.target_seq_2bit(), t.seq_offset + off as u64));
+        }
+        probes.push(TumorHaplotypeProbe {
+            target_id: av.target_id,
+            win_s,
+            win_e,
+            alt_hap,
+        });
+    }
+    probes.sort_unstable_by(|a, b| {
+        (a.target_id, a.win_s, a.win_e, &a.alt_hap).cmp(&(b.target_id, b.win_s, b.win_e, &b.alt_hap))
+    });
+    probes.dedup();
+    probes
+}
+
+/// Collection of triggered active tiles across all targets during streaming.
+#[derive(Default)]
+pub struct ActiveRegionCollector {
+    pub tiles: FxHashMap<(u32, u32), ActiveTileBuffer>,
+    pub target_arena_bytes: FxHashMap<u32, usize>,
+    pub total_arena_bytes: usize,
+    /// Optional forced `(target_id, tile_idx)` set populated from Tumor haplotype probes in
+    /// `spurfowl somatic` so Matched Normal buffers reads even when linear alignment shows 0 indels.
+    pub forced_tiles: FxHashSet<(u32, u32)>,
+    /// Deterministic throttle counter preventing repeated full-map eviction scans when genuinely saturated.
+    eviction_cooldown: u32,
+}
+
+impl ActiveRegionCollector {
+    /// Create a collector pre-seeded with forced tiles overlapping `probes`.
+    pub fn with_forced_probes(probes: &[TumorHaplotypeProbe]) -> Self {
+        let mut forced_tiles = FxHashSet::default();
+        for p in probes {
+            if p.win_e > p.win_s {
+                let t_s = p.win_s / ACTIVE_TILE_BP;
+                let t_e = p.win_e.saturating_sub(1) / ACTIVE_TILE_BP;
+                for tidx in t_s..=t_e {
+                    forced_tiles.insert((p.target_id, tidx));
+                }
+            }
+        }
+        Self {
+            forced_tiles,
+            ..Self::default()
+        }
+    }
+
+    fn evict_matching(&mut self, pred: impl Fn(&ActiveTileBuffer) -> bool) {
+        for (&(tid, tidx), buf) in &mut self.tiles {
+            if buf.arena.is_empty() || self.forced_tiles.contains(&(tid, tidx)) {
+                continue;
+            }
+            if pred(buf) {
+                let freed = buf.arena.len();
+                buf.reads.clear();
+                buf.reads.shrink_to_fit();
+                buf.arena.clear();
+                buf.arena.shrink_to_fit();
+                buf.ref_reads_stored = 0;
+                self.total_arena_bytes = self.total_arena_bytes.saturating_sub(freed);
+                if let Some(tb) = self.target_arena_bytes.get_mut(&tid) {
+                    *tb = tb.saturating_sub(freed);
+                }
+            }
+        }
+    }
+
+    /// Deterministically reclaim arena memory from cold/singleton tiles when `total_arena_bytes`
+    /// reaches `max_global_bytes`, preserving `event_reads`, `total_tile_reads`, and `cigar_hints`
+    /// while freeing read payloads so ultra-deep (`150-300x`) WES never starves later active tiles.
+    /// Every pass evicts all tiles matching a pure predicate, so eviction is 100% order-independent
+    /// and bitwise-deterministic across `-t 1 == -t 4 == -t 8`.
+    pub(crate) fn maybe_evict_cold_tiles(&mut self, max_global_bytes: usize) {
+        if self.total_arena_bytes < max_global_bytes {
+            return;
+        }
+        if self.eviction_cooldown > 0 {
+            self.eviction_cooldown -= 1;
+            return;
+        }
+
+        // Pass 1: Evict 1-read singleton noise tiles (cannot assemble variants).
+        self.evict_matching(|b| b.event_reads <= 1);
+        // Pass 2: If still >=85% full, evict <=2-event noise tiles at deep coverage (<=2.5% event rate).
+        if self.total_arena_bytes * 100 >= max_global_bytes * 85 {
+            self.evict_matching(|b| b.event_reads <= 2 && b.total_tile_reads >= 80);
+        }
+        // Pass 3: If still >=90% full, evict <=3-event noise tiles at ultra-deep coverage (<=2.0% event rate).
+        if self.total_arena_bytes * 100 >= max_global_bytes * 90 {
+            self.evict_matching(|b| b.event_reads <= 3 && b.total_tile_reads >= 150);
+        }
+
+        // If we reclaimed little memory, wait EVICTION_COOLDOWN_WRITES blocked writes before scanning again.
+        if self.total_arena_bytes * 100 >= max_global_bytes * 90 {
+            self.eviction_cooldown = EVICTION_COOLDOWN_WRITES;
+        }
+    }
+}
+
+/// Returns `true` if a soft-clipped tail is NovaSeq poly-G/poly-C dark-cycle noise or
+/// Illumina TruSeq/Nextera adapter read-through (should NOT trigger active-region assembly).
+#[inline]
+fn is_adapter_or_polyg_clip(tail: &[u8]) -> bool {
+    let n = tail.len();
+    if n < 6 {
+        return false;
+    }
+    let g_cnt = tail.iter().filter(|&&b| b == b'G').count();
+    let c_cnt = tail.iter().filter(|&&b| b == b'C').count();
+    if g_cnt * 4 >= n * 3 || c_cnt * 4 >= n * 3 {
+        return true;
+    }
+    if n >= 8
+        && (memchr::memmem::find(tail, b"AGATCGGA").is_some()
+            || memchr::memmem::find(tail, b"TCCGATCT").is_some()
+            || memchr::memmem::find(tail, b"CTGTCTCT").is_some()
+            || memchr::memmem::find(tail, b"AGAGACAG").is_some())
+    {
+        return true;
+    }
+    false
+}
+
+impl ActiveRegionCollector {
+    /// Record an aligned read that carries an indel, interior soft-clip, or clustered mismatch,
+    /// keying by the actual **event coordinate** so reads spanning tile boundaries are never lost.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_event_read(
+        &mut self,
+        frag_id: u32,
+        target_len: u32,
+        aln: &ReadAlignment,
+        seq_fwd_ref: &[u8],
+        qual_fwd_ref: &[u8],
+        is_f1r2: bool,
+        is_paired: bool,
+        clustered_mm_local: Option<u32>,
+    ) {
+        let interior_left_clip = aln.left_clip >= 10
+            && aln.local_start > 5
+            && (aln.left_clip as usize) <= seq_fwd_ref.len()
+            && !is_adapter_or_polyg_clip(&seq_fwd_ref[..aln.left_clip as usize]);
+        let interior_right_clip = aln.right_clip >= 10
+            && (aln.local_start + aln.ref_len + 5) < target_len
+            && (aln.right_clip as usize) <= seq_fwd_ref.len()
+            && !is_adapter_or_polyg_clip(
+                &seq_fwd_ref[seq_fwd_ref.len() - aln.right_clip as usize..],
+            );
+        let has_interior_clip = interior_left_clip || interior_right_clip;
+        if aln.indels == 0 && !has_interior_clip && clustered_mm_local.is_none() {
+            if !self.forced_tiles.is_empty() {
+                self.record_supporting_ref_read(
+                    frag_id,
+                    aln,
+                    seq_fwd_ref,
+                    qual_fwd_ref,
+                    is_f1r2,
+                    is_paired,
+                );
+            }
+            return;
+        }
+
+        // Determine primary event coordinate inside `target_id`
+        let mut event_pos = clustered_mm_local.unwrap_or(aln.local_start + aln.ref_len / 2);
+        let mut extracted_hints: smallvec::SmallVec<[CigarIndelHint; 2]> = smallvec::SmallVec::new();
+        if aln.indels > 0 {
+            let mut r_off = aln.local_start;
+            let mut q_off = 0usize;
+            for &op in &aln.cigar {
+                match op {
+                    CigarOp::SoftClip(n) => q_off += n as usize,
+                    CigarOp::Match(n) => {
+                        r_off += n as u32;
+                        q_off += n as usize;
+                    }
+                    CigarOp::Ins(n) => {
+                        let nu = n as usize;
+                        event_pos = r_off;
+                        if q_off + nu <= seq_fwd_ref.len() {
+                            extracted_hints.push(CigarIndelHint {
+                                local_pos: r_off,
+                                ref_del_len: 0,
+                                ins_seq: seq_fwd_ref[q_off..q_off + nu].to_vec(),
+                            });
+                        }
+                        q_off += nu;
+                    }
+                    CigarOp::Del(n) => {
+                        event_pos = r_off;
+                        extracted_hints.push(CigarIndelHint {
+                            local_pos: r_off,
+                            ref_del_len: n,
+                            ins_seq: Vec::new(),
+                        });
+                        r_off += n as u32;
+                    }
+                }
+            }
+        } else if interior_left_clip {
+            event_pos = aln.local_start;
+        } else if interior_right_clip {
+            event_pos = aln.local_start + aln.ref_len;
+        }
+
+        if self.total_arena_bytes >= MAX_GLOBAL_ARENA_BYTES {
+            self.maybe_evict_cold_tiles(MAX_GLOBAL_ARENA_BYTES);
+        }
+
+        let tile_idx = event_pos / ACTIVE_TILE_BP;
+        let entry = self.tiles.entry((aln.target_id, tile_idx)).or_default();
+        entry.event_reads += 1;
+        entry.total_tile_reads += 1;
+
+        for hint in extracted_hints {
+            if entry.cigar_hints.contains_key(&hint)
+                || entry.cigar_hints.len() < MAX_CIGAR_HINTS_PER_TILE
+            {
+                *entry.cigar_hints.entry(hint).or_insert(0) += 1;
+            }
+        }
+
+        let tgt_bytes = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
+        let event_stored = entry.reads.len() - entry.ref_reads_stored as usize;
+        if event_stored < MAX_EVENT_READS_PER_TILE
+            && tgt_bytes < MAX_TARGET_ARENA_BYTES
+            && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+        {
+            let added = entry.push_read(
+                frag_id,
+                tile_idx.min(u16::MAX as u32) as u16,
+                aln.local_start,
+                seq_fwd_ref,
+                qual_fwd_ref,
+                aln.mapq,
+                aln.is_rc,
+                is_f1r2,
+                is_paired,
+                true,
+                aln.left_clip,
+                aln.right_clip,
+            );
+            *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
+            self.total_arena_bytes += added;
+        }
+        // If forced tumor-probe tiles exist on this target, also buffer on any other overlapped forced tile!
+        if !self.forced_tiles.is_empty() {
+            let t_start = aln.local_start / ACTIVE_TILE_BP;
+            let t_end = (aln.local_start + aln.ref_len.saturating_sub(1)) / ACTIVE_TILE_BP;
+            for other_tile in t_start..=t_end {
+                if other_tile != tile_idx && self.forced_tiles.contains(&(aln.target_id, other_tile)) {
+                    let tgt_b = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
+                    let f_entry = self.tiles.entry((aln.target_id, other_tile)).or_default();
+                    f_entry.total_tile_reads += 1;
+                    if f_entry.reads.len() < MAX_FORCED_READS_PER_TILE
+                        && tgt_b < MAX_TARGET_ARENA_BYTES
+                        && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+                    {
+                        let added = f_entry.push_read(
+                            frag_id,
+                            other_tile.min(u16::MAX as u32) as u16,
+                            aln.local_start,
+                            seq_fwd_ref,
+                            qual_fwd_ref,
+                            aln.mapq,
+                            aln.is_rc,
+                            is_f1r2,
+                            is_paired,
+                            false,
+                            aln.left_clip,
+                            aln.right_clip,
+                        );
+                        f_entry.ref_reads_stored += 1;
+                        *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
+                        self.total_arena_bytes += added;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attach clean supporting reference reads to ANY tile overlapped by `aln` that has already
+    /// reached `event_reads >= 2` (or is in `forced_tiles` for matched-normal verification!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_supporting_ref_read(
+        &mut self,
+        frag_id: u32,
+        aln: &ReadAlignment,
+        seq_fwd_ref: &[u8],
+        qual_fwd_ref: &[u8],
+        is_f1r2: bool,
+        is_paired: bool,
+    ) {
+        let t_start = aln.local_start / ACTIVE_TILE_BP;
+        let t_end = (aln.local_start + aln.ref_len.saturating_sub(1)) / ACTIVE_TILE_BP;
+        for tile_idx in t_start..=t_end {
+            let is_forced = !self.forced_tiles.is_empty()
+                && self.forced_tiles.contains(&(aln.target_id, tile_idx));
+            let tgt_bytes = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
+            if is_forced {
+                let entry = self.tiles.entry((aln.target_id, tile_idx)).or_default();
+                entry.total_tile_reads += 1;
+                if (entry.ref_reads_stored as usize) < MAX_FORCED_READS_PER_TILE
+                    && tgt_bytes < MAX_TARGET_ARENA_BYTES
+                    && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+                {
+                    let added = entry.push_read(
+                        frag_id,
+                        tile_idx.min(u16::MAX as u32) as u16,
+                        aln.local_start,
+                        seq_fwd_ref,
+                        qual_fwd_ref,
+                        aln.mapq,
+                        aln.is_rc,
+                        is_f1r2,
+                        is_paired,
+                        false,
+                        aln.left_clip,
+                        aln.right_clip,
+                    );
+                    entry.ref_reads_stored += 1;
+                    *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
+                    self.total_arena_bytes += added;
+                }
+            } else if let Some(entry) = self.tiles.get_mut(&(aln.target_id, tile_idx)) {
+                entry.total_tile_reads += 1;
+                // Gate supporting REF-read buffering on genuine multi-read event support (>=3 events
+                // and either >=6 events or >=4% local event fraction) so 1-2 read sequencing noise
+                // on ultra-deep (150-300x) WES never floods the active-region arena with REF reads!
+                let ref_worthy = entry.event_reads >= 3
+                    && (entry.event_reads >= 6
+                        || entry.event_reads.saturating_mul(25) >= entry.total_tile_reads);
+                if ref_worthy
+                    && (entry.ref_reads_stored as usize) < MAX_REF_READS_PER_TILE
+                    && tgt_bytes < MAX_TARGET_ARENA_BYTES
+                    && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+                {
+                    let added = entry.push_read(
+                        frag_id,
+                        tile_idx.min(u16::MAX as u32) as u16,
+                        aln.local_start,
+                        seq_fwd_ref,
+                        qual_fwd_ref,
+                        aln.mapq,
+                        aln.is_rc,
+                        is_f1r2,
+                        is_paired,
+                        false,
+                        aln.left_clip,
+                        aln.right_clip,
+                    );
+                    entry.ref_reads_stored += 1;
+                    *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
+                    self.total_arena_bytes += added;
+                }
+            }
+        }
+    }
+}
+
+/// One assembled & joint Pair-HMM-verified variant event (indel, MNV, complex delins, or ITD).
+#[derive(Clone, Debug)]
+pub struct AssembledVariant {
+    pub chrom_id: u32,
+    pub target_id: u32,
+    pub pos: u32,
+    pub ref_allele: Vec<u8>,
+    pub alt_allele: Vec<u8>,
+    pub alt_count: u32,
+    pub ref_count_local: u32,
+    /// Unscaled raw fragment counts for Fisher strand / orientation bias tests.
+    pub alt_fwd: u32,
+    pub alt_rev: u32,
+    pub alt_f1r2: u32,
+    pub alt_f2r1: u32,
+    pub bq_sum: u64,
+    pub mapq_sum: u64,
+    pub haplotype_lod: f64,
+    pub is_itd: bool,
+}
+
+/// Reusable per-thread Pair-HMM DP scratch buffers + precomputed `[f64; 64]` linear & log LUTs.
+pub struct PairHmmScratch {
+    cur_m: Vec<f64>,
+    cur_i: Vec<f64>,
+    cur_d: Vec<f64>,
+    prev_m: Vec<f64>,
+    prev_i: Vec<f64>,
+    prev_d: Vec<f64>,
+    p_match: [f64; 64],
+    p_mismatch: [f64; 64],
+    ln_match: [f64; 64],
+}
+
+impl Default for PairHmmScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PairHmmScratch {
+    pub fn new() -> Self {
+        let mut p_match = [0.0f64; 64];
+        let mut p_mismatch = [0.0f64; 64];
+        let mut ln_match = [0.0f64; 64];
+        for q in 0..64usize {
+            let qp = (q as u8).clamp(6, 42) as f64;
+            let eps = 10f64.powf(-qp / 10.0);
+            p_match[q] = 1.0 - eps;
+            p_mismatch[q] = eps / 3.0;
+            ln_match[q] = (1.0 - eps).ln();
+        }
+        Self {
+            cur_m: Vec::with_capacity(192),
+            cur_i: Vec::with_capacity(192),
+            cur_d: Vec::with_capacity(192),
+            prev_m: Vec::with_capacity(192),
+            prev_i: Vec::with_capacity(192),
+            prev_d: Vec::with_capacity(192),
+            p_match,
+            p_mismatch,
+            ln_match,
+        }
+    }
+}
+
+/// Left-align a CIGAR indel hint `(local_pos, ref_del_len, ins_seq)` against the target sequence
+/// so `normal_indel_hints` match Pair-HMM left-aligned VCF coordinates even inside long homopolymers/STRs!
+fn left_align_cigar_hint_pos(idx: &MmapIndex, target_id: u32, h: &CigarIndelHint) -> u32 {
+    let target = &idx.targets()[target_id as usize];
+    let t_len = target.seq_len as usize;
+    let seq_2bit = idx.target_seq_2bit();
+    let seq_off = target.seq_offset;
+
+    if h.ref_del_len > 0 && h.ins_seq.is_empty() {
+        let mut r_s = (h.local_pos as usize).min(t_len);
+        let mut r_e = (r_s + h.ref_del_len as usize).min(t_len);
+        while r_s > 0 && r_e > r_s {
+            let prev = get_2bit_ascii(seq_2bit, seq_off + (r_s - 1) as u64);
+            let last = get_2bit_ascii(seq_2bit, seq_off + (r_e - 1) as u64);
+            if prev == last {
+                r_s -= 1;
+                r_e -= 1;
+            } else {
+                break;
+            }
+        }
+        r_s.saturating_sub(1) as u32
+    } else if h.ref_del_len == 0 && !h.ins_seq.is_empty() {
+        let mut pos = (h.local_pos as usize).min(t_len);
+        let mut ins = h.ins_seq.clone();
+        while pos > 0 && !ins.is_empty() {
+            let prev = get_2bit_ascii(seq_2bit, seq_off + (pos - 1) as u64);
+            if prev == *ins.last().unwrap() {
+                pos -= 1;
+                let last = ins.pop().unwrap();
+                ins.insert(0, last);
+            } else {
+                break;
+            }
+        }
+        pos.saturating_sub(1) as u32
+    } else {
+        h.local_pos
+    }
+}
+
+/// Run deterministic local haplotype assembly & joint multi-haplotype Pair-HMM scoring across all
+/// triggered active regions in parallel, returning `(assembled_variants, normal_indel_hints)` and
+/// dropping all read arenas immediately.
+pub fn assemble_all_active_regions(
+    idx: &MmapIndex,
+    collector: ActiveRegionCollector,
+    min_event_reads: u32,
+) -> (Vec<AssembledVariant>, FxHashMap<NormalIndelHintKey, u32>) {
+    let (vars, hints, _) =
+        assemble_all_active_regions_with_probes(idx, collector, min_event_reads, false, &[]);
+    (vars, hints)
+}
+
+/// Full active-region assembly with optional tumor haplotype probe export (`collect_probes`) and
+/// Mutect2-style matched-normal Pair-HMM verification against injected `forced_probes`.
+pub fn assemble_all_active_regions_with_probes(
+    idx: &MmapIndex,
+    collector: ActiveRegionCollector,
+    min_event_reads: u32,
+    collect_probes: bool,
+    forced_probes: &[TumorHaplotypeProbe],
+) -> (
+    Vec<AssembledVariant>,
+    FxHashMap<NormalIndelHintKey, u32>,
+    Vec<TumorHaplotypeProbe>,
+) {
+    // 0. If matched-normal forced tumor-haplotype probes were supplied, unpack buffered Normal
+    //    reads overlapping each unique probe window `(target_id, win_s, win_e)` BEFORE consuming
+    //    `collector.tiles`.
+    struct ProbeVerifyWork {
+        target_id: u32,
+        win_s: u32,
+        win_e: u32,
+        tile_scales: FxHashMap<u16, (f64, f64)>,
+        reads: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)>,
+        probe_haps: Vec<Vec<u8>>,
+    }
+    let mut probe_work_items: Vec<ProbeVerifyWork> = Vec::new();
+    if !forced_probes.is_empty() {
+        let mut grouped: FxHashMap<(u32, u32, u32), Vec<Vec<u8>>> = FxHashMap::default();
+        for p in forced_probes {
+            grouped
+                .entry((p.target_id, p.win_s, p.win_e))
+                .or_default()
+                .push(p.alt_hap.clone());
+        }
+        let mut keys: Vec<(u32, u32, u32)> = grouped.keys().copied().collect();
+        keys.sort_unstable();
+        for (tid, win_s, win_e) in keys {
+            let mut probe_haps = grouped.remove(&(tid, win_s, win_e)).unwrap_or_default();
+            probe_haps.sort_unstable();
+            probe_haps.dedup();
+            if probe_haps.is_empty() || win_e <= win_s + 20 {
+                continue;
+            }
+            let t_s = win_s / ACTIVE_TILE_BP;
+            let t_e = win_e.saturating_sub(1) / ACTIVE_TILE_BP;
+            let mut tile_scales: FxHashMap<u16, (f64, f64)> = FxHashMap::default();
+            let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
+            let max_cap = 4 * MAX_FORCED_READS_PER_TILE;
+            for t_idx in t_s..=t_e {
+                if let Some(buf) = collector.tiles.get(&(tid, t_idx)) {
+                    let mut retained_ev = 0u32;
+                    let mut retained_rf = 0u32;
+                    for &m in &buf.reads {
+                        if unpacked.len() < max_cap {
+                            if m.is_event() {
+                                retained_ev += 1;
+                            } else {
+                                retained_rf += 1;
+                            }
+                            let (seq, qual) = m.unpack_seq_qual(&buf.arena);
+                            unpacked.push((seq, qual, m));
+                        }
+                    }
+                    // Only extrapolate subsampling scale when the tile actually buffered a
+                    // representative sample (>=32 events / >=24 refs) rather than being truncated
+                    // early by the global arena ceiling on deep (>=150x) WES!
+                    let ev_s = if retained_ev >= 32 && buf.event_reads > retained_ev {
+                        ((buf.event_reads as f64) / (retained_ev as f64)).min(3.0)
+                    } else {
+                        1.0
+                    };
+                    let seen_rf = buf.total_tile_reads.saturating_sub(buf.event_reads);
+                    let rf_s = if retained_rf >= 24 && seen_rf > retained_rf {
+                        ((seen_rf as f64) / (retained_rf as f64)).min(4.0)
+                    } else {
+                        1.0
+                    };
+                    tile_scales.insert(t_idx.min(u16::MAX as u32) as u16, (ev_s, rf_s));
+                }
+            }
+            if !unpacked.is_empty() {
+                probe_work_items.push(ProbeVerifyWork {
+                    target_id: tid,
+                    win_s,
+                    win_e,
+                    tile_scales,
+                    reads: unpacked,
+                    probe_haps,
+                });
+            }
+        }
+    }
+
+    // Extract left-aligned normal indel-hint AND soft-clip ITD/del-hint summary from ALL tiles
+    // (including 1-read tiles!) so matched-normal somatic veto catches even 1-read normal indels/ITDs.
+    let mut normal_indel_hints: FxHashMap<NormalIndelHintKey, u32> = FxHashMap::default();
+    let mut by_target: FxHashMap<u32, Vec<(u32, ActiveTileBuffer)>> = FxHashMap::default();
+
+    for ((tid, tile_idx), buf) in collector.tiles {
+        let t = &idx.targets()[tid as usize];
+        for (h, &cnt) in &buf.cigar_hints {
+            let la_local = left_align_cigar_hint_pos(idx, tid, h);
+            let gpos = t.padded_start + la_local;
+            let delta = (h.ins_seq.len() as i32 - h.ref_del_len as i32).clamp(-30000, 30000) as i16;
+            if delta != 0 {
+                let k = pack_normal_indel_hint_key(t.chrom_id, gpos, delta);
+                *normal_indel_hints.entry(k).or_insert(0) += cnt;
+            }
+        }
+        // Also scan soft-clipped reads in this tile for large ITD / deletion hints (even when event_reads == 1!)
+        let has_large_clip = buf.reads.iter().any(|m| m.left_clip >= 12 || m.right_clip >= 12);
+        if has_large_clip {
+            let win_s = (tile_idx * ACTIVE_TILE_BP).saturating_sub(120);
+            let win_e = ((tile_idx + 1) * ACTIVE_TILE_BP + 200).min(t.seq_len);
+            if win_e > win_s + 24 {
+                let mut ref_win = Vec::with_capacity((win_e - win_s) as usize);
+                for off in win_s..win_e {
+                    ref_win.push(get_2bit_ascii(idx.target_seq_2bit(), t.seq_offset + off as u64));
+                }
+                let mut seen_clip_frags: FxHashSet<(u32, i16)> = FxHashSet::default();
+                for &m in &buf.reads {
+                    if m.left_clip < 12 && m.right_clip < 12 {
+                        continue;
+                    }
+                    let (seq, _) = m.unpack_seq_qual(&buf.arena);
+                    for (rel_anchor, delta) in probe_clip_indel_events(&ref_win, win_s, &seq, m) {
+                        // Left-align clip-derived deletion/ITD anchor in repeat tracts so normal
+                        // indel hints align with Pair-HMM left-aligned VCF coordinates.
+                        let mut la_anchor = rel_anchor;
+                        if delta < 0 {
+                            let del_len = (-delta) as usize;
+                            let mut r_s = la_anchor;
+                            let mut r_e = (r_s + del_len).min(ref_win.len());
+                            while r_s > 0 && r_e > r_s && ref_win[r_s - 1] == ref_win[r_e - 1] {
+                                r_s -= 1;
+                                r_e -= 1;
+                            }
+                            la_anchor = r_s.saturating_sub(1);
+                        } else if delta > 0 {
+                            let dup_len = delta as usize;
+                            let mut pos = la_anchor;
+                            while pos >= dup_len && pos > 0 && ref_win[pos - 1] == ref_win[pos - dup_len] {
+                                pos -= 1;
+                            }
+                            la_anchor = pos.saturating_sub(1);
+                        }
+                        if seen_clip_frags.insert((m.frag_id, delta)) {
+                            let gpos = t.padded_start + win_s + la_anchor as u32;
+                            let k = pack_normal_indel_hint_key(t.chrom_id, gpos, delta);
+                            *normal_indel_hints.entry(k).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if buf.event_reads >= min_event_reads {
+            by_target.entry(tid).or_default().push((tile_idx, buf));
+        }
+    }
+
+    struct ActiveWindowWork {
+        target_id: u32,
+        win_s: u32,
+        win_e: u32,
+        tile_scales: FxHashMap<u16, (f64, f64)>,
+        reads: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)>,
+        hints: FxHashMap<CigarIndelHint, u32>,
+    }
+
+    let mut work_items: Vec<ActiveWindowWork> = Vec::new();
+    for (tid, mut tiles) in by_target {
+        tiles.sort_unstable_by_key(|(idx, _)| *idx);
+        let t_len = idx.targets()[tid as usize].seq_len;
+        let mut i = 0usize;
+        while i < tiles.len() {
+            let start_tile = tiles[i].0;
+            let mut end_tile = start_tile;
+            let mut tile_scales: FxHashMap<u16, (f64, f64)> = FxHashMap::default();
+            let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
+            let mut hints: FxHashMap<CigarIndelHint, u32> = FxHashMap::default();
+
+            let mut j = i;
+            // Cap merged multi-tile window at <= 4 tiles (<= 800 bp) without dropping reads from later tiles
+            while j < tiles.len()
+                && (j == i || (tiles[j].0 <= end_tile + 1 && (tiles[j].0 - start_tile) < 4))
+            {
+                let t_idx = tiles[j].0;
+                end_tile = t_idx;
+                let mut retained_events_tile = 0u32;
+                let mut retained_refs_tile = 0u32;
+                let max_cap = 4 * (MAX_EVENT_READS_PER_TILE + MAX_REF_READS_PER_TILE);
+                for &m in &tiles[j].1.reads {
+                    if unpacked.len() < max_cap {
+                        if m.is_event() {
+                            retained_events_tile += 1;
+                        } else {
+                            retained_refs_tile += 1;
+                        }
+                        let (seq, qual) = m.unpack_seq_qual(&tiles[j].1.arena);
+                        unpacked.push((seq, qual, m));
+                    }
+                }
+                // Only extrapolate subsampling scale when this tile buffered a representative
+                // sample (>=32 events / >=24 refs) — never inflate 2-read global-arena-truncated
+                // artifacts into 20-read false positives on deep (>=150x) WES!
+                let event_scale = if retained_events_tile >= 32
+                    && tiles[j].1.event_reads > retained_events_tile
+                {
+                    ((tiles[j].1.event_reads as f64) / (retained_events_tile as f64)).min(3.0)
+                } else {
+                    1.0
+                };
+                let seen_refs_tile = tiles[j].1.total_tile_reads.saturating_sub(tiles[j].1.event_reads);
+                let ref_scale = if retained_refs_tile >= 24 && seen_refs_tile > retained_refs_tile {
+                    ((seen_refs_tile as f64) / (retained_refs_tile as f64)).min(4.0)
+                } else {
+                    1.0
+                };
+                tile_scales.insert(t_idx.min(u16::MAX as u32) as u16, (event_scale, ref_scale));
+                for (h, c) in std::mem::take(&mut tiles[j].1.cigar_hints) {
+                    *hints.entry(h).or_insert(0) += c;
+                }
+                j += 1;
+            }
+            let win_s = (start_tile * ACTIVE_TILE_BP).saturating_sub(80);
+            let win_e = ((end_tile + 1) * ACTIVE_TILE_BP + 160).min(t_len);
+            if win_e > win_s + 40 && !unpacked.is_empty() {
+                work_items.push(ActiveWindowWork {
+                    target_id: tid,
+                    win_s,
+                    win_e,
+                    tile_scales,
+                    reads: unpacked,
+                    hints,
+                });
+            }
+            i = j;
+        }
+    }
+
+    work_items.sort_unstable_by_key(|x| (x.target_id, x.win_s, x.win_e));
+
+    let results: Vec<(Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>)> = work_items
+        .into_par_iter()
+        .map_init(PairHmmScratch::new, |hmm_scratch, item| {
+            assemble_one_window(
+                idx,
+                item.target_id,
+                item.win_s,
+                item.win_e,
+                &item.tile_scales,
+                &item.reads,
+                &item.hints,
+                min_event_reads,
+                collect_probes,
+                hmm_scratch,
+            )
+        })
+        .collect();
+
+    let mut all_variants: Vec<AssembledVariant> = Vec::new();
+    let mut out_probes: Vec<TumorHaplotypeProbe> = Vec::new();
+    for (vs, ps) in results {
+        all_variants.extend(vs);
+        out_probes.extend(ps);
+    }
+
+    // Run matched-normal Pair-HMM verification over forced tumor haplotype probes (min_alt = 1!)
+    if !probe_work_items.is_empty() {
+        let verified: Vec<AssembledVariant> = probe_work_items
+            .into_par_iter()
+            .map_init(PairHmmScratch::new, |hmm_scratch, item| {
+                verify_probe_window(
+                    idx,
+                    item.target_id,
+                    item.win_s,
+                    item.win_e,
+                    &item.tile_scales,
+                    &item.reads,
+                    &item.probe_haps,
+                    hmm_scratch,
+                )
+            })
+            .flatten()
+            .collect();
+        all_variants.extend(verified);
+    }
+
+    all_variants.sort_unstable_by(|a, b| {
+        (a.chrom_id, a.pos, &a.ref_allele, &a.alt_allele)
+            .cmp(&(b.chrom_id, b.pos, &b.ref_allele, &b.alt_allele))
+            .then_with(|| b.alt_count.cmp(&a.alt_count))
+    });
+    all_variants.dedup_by(|a, b| {
+        a.chrom_id == b.chrom_id
+            && a.pos == b.pos
+            && a.ref_allele == b.ref_allele
+            && a.alt_allele == b.alt_allele
+    });
+    if !out_probes.is_empty() {
+        out_probes.sort_unstable_by(|a, b| {
+            (a.target_id, a.win_s, a.win_e, &a.alt_hap)
+                .cmp(&(b.target_id, b.win_s, b.win_e, &b.alt_hap))
+        });
+        out_probes.dedup();
+    }
+    (all_variants, normal_indel_hints, out_probes)
+}
+
+/// Key uniquely identifying an atomic haplotype edit `(rel_pos, ref_allele, alt_allele)` within a window.
+type AtomicEditKey = (usize, Vec<u8>, Vec<u8>);
+
+/// Matched-normal Mutect2-style Pair-HMM verification for forced tumor haplotype probes:
+/// injects each tumor `probe_hap` PLUS its SNP-only baseline (stripping indels so flanking
+/// germline SNPs never cause a false positive normal call!) PLUS Normal's own local DBG
+/// haplotypes, and emits any probe non-SNV edit with `>= 1` supporting Normal fragment!
+#[allow(clippy::too_many_arguments)]
+fn verify_probe_window(
+    idx: &MmapIndex,
+    target_id: u32,
+    win_s: u32,
+    win_e: u32,
+    tile_scales: &FxHashMap<u16, (f64, f64)>,
+    unpacked: &[(Vec<u8>, Vec<u8>, CompactReadMeta)],
+    probe_haps: &[Vec<u8>],
+    hmm_scratch: &mut PairHmmScratch,
+) -> Vec<AssembledVariant> {
+    let target = &idx.targets()[target_id as usize];
+    let win_len = (win_e - win_s) as usize;
+    let mut ref_hap = Vec::with_capacity(win_len);
+    for off in win_s..win_e {
+        ref_hap.push(get_2bit_ascii(
+            idx.target_seq_2bit(),
+            target.seq_offset + off as u64,
+        ));
+    }
+
+    let mut candidate_haps: Vec<Vec<u8>> = Vec::new();
+    let mut seen_haps: FxHashSet<Vec<u8>> = FxHashSet::default();
+    seen_haps.insert(ref_hap.clone());
+
+    // Track exact atomic non-SNV edits carried by the injected tumor probes so we emit them at min_alt = 1
+    let mut probe_edit_keys: FxHashSet<AtomicEditKey> = FxHashSet::default();
+    for ph in probe_haps {
+        if *ph != ref_hap && seen_haps.insert(ph.clone()) {
+            candidate_haps.push(ph.clone());
+        }
+        let edits = diff_haplotypes_minimal(&ref_hap, ph);
+        let mut snps_only = ref_hap.clone();
+        let mut had_snp = false;
+        for (rel_pos, ref_a, alt_a) in edits {
+            if ref_a.len() == 1 && alt_a.len() == 1 {
+                if rel_pos < snps_only.len() {
+                    snps_only[rel_pos] = alt_a[0];
+                    had_snp = true;
+                }
+            } else {
+                probe_edit_keys.insert((rel_pos, ref_a, alt_a));
+            }
+        }
+        // Always include the indel-stripped flanking-SNP baseline haplotype so Normal reads
+        // carrying flanking germline SNPs WITHOUT the somatic indel prefer `snps_only` over `ph`!
+        if had_snp && snps_only != ref_hap && seen_haps.insert(snps_only.clone()) {
+            candidate_haps.push(snps_only);
+        }
+    }
+    if probe_edit_keys.is_empty() {
+        return Vec::new();
+    }
+
+    // Also assemble Normal's own local DBG haplotypes so Normal's true diploid haplotypes are present
+    for &k in &[31usize, 21usize] {
+        if ref_hap.len() <= k + 10 || candidate_haps.len() >= 18 {
+            break;
+        }
+        for hap in assemble_local_dbg(&ref_hap, unpacked, k, 2) {
+            if seen_haps.insert(hap.clone()) {
+                candidate_haps.push(hap);
+            }
+            if candidate_haps.len() >= 18 {
+                break;
+            }
+        }
+    }
+
+    let (mut vars, _) = score_candidate_haps_window(
+        target,
+        target_id,
+        win_s,
+        win_e,
+        &ref_hap,
+        &candidate_haps,
+        tile_scales,
+        unpacked,
+        1,
+        false,
+        Some(&probe_edit_keys),
+        hmm_scratch,
+    );
+    // Keep only non-SNV edits that were probed from Tumor
+    vars.retain(|v| {
+        let rel = v.pos.saturating_sub(target.padded_start + win_s) as usize;
+        probe_edit_keys.contains(&(rel, v.ref_allele.clone(), v.alt_allele.clone()))
+    });
+    vars
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_one_window(
+    idx: &MmapIndex,
+    target_id: u32,
+    win_s: u32,
+    win_e: u32,
+    tile_scales: &FxHashMap<u16, (f64, f64)>,
+    unpacked: &[(Vec<u8>, Vec<u8>, CompactReadMeta)],
+    hints: &FxHashMap<CigarIndelHint, u32>,
+    min_alt: u32,
+    collect_probes: bool,
+    hmm_scratch: &mut PairHmmScratch,
+) -> (Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>) {
+    let target = &idx.targets()[target_id as usize];
+    let win_len = (win_e - win_s) as usize;
+    let mut ref_hap = Vec::with_capacity(win_len);
+    for off in win_s..win_e {
+        ref_hap.push(get_2bit_ascii(
+            idx.target_seq_2bit(),
+            target.seq_offset + off as u64,
+        ));
+    }
+
+    let mut candidate_haps: Vec<Vec<u8>> = Vec::new();
+    let mut seen_haps: FxHashSet<Vec<u8>> = FxHashSet::default();
+    seen_haps.insert(ref_hap.clone());
+
+    // 1. Direct CIGAR indel hints: collapse shifted homopolymer/STR CIGAR alignments onto their
+    //    exact resulting haplotype sequence BEFORE applying the min_alt count threshold!
+    let mut hint_hap_counts: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+    for (hint, &cnt) in hints {
+        if hint.local_pos >= win_s && hint.local_pos <= win_e {
+            let rel = (hint.local_pos - win_s) as usize;
+            let del_end = (rel + hint.ref_del_len as usize).min(ref_hap.len());
+            let mut hap = Vec::with_capacity(ref_hap.len() + hint.ins_seq.len());
+            hap.extend_from_slice(&ref_hap[..rel]);
+            hap.extend_from_slice(&hint.ins_seq);
+            hap.extend_from_slice(&ref_hap[del_end..]);
+            if hap != ref_hap {
+                *hint_hap_counts.entry(hap).or_insert(0) += cnt;
+            }
+        }
+    }
+    let mut sorted_hint_haps: Vec<(Vec<u8>, u32)> = hint_hap_counts.into_iter().collect();
+    sorted_hint_haps.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (hap, cnt) in sorted_hint_haps.into_iter().take(10) {
+        if cnt < min_alt.min(2) {
+            continue;
+        }
+        if seen_haps.insert(hap.clone()) {
+            candidate_haps.push(hap);
+        }
+    }
+
+    // 2. Deterministic zero-clone in-place backtracking local de Bruijn graph assembly
+    //    Use k=31 first (resolves 6-28 bp coding tandem repeats without DBG cycles, like GATK),
+    //    then fall back to k=21 for lower-coverage or high-SNP regions.
+    for &k in &[31usize, 21usize] {
+        if ref_hap.len() <= k + 10 {
+            continue;
+        }
+        let dbg_haps = assemble_local_dbg(&ref_hap, unpacked, k, min_alt.min(2) as usize);
+        for hap in dbg_haps {
+            if seen_haps.insert(hap.clone()) {
+                candidate_haps.push(hap);
+            }
+        }
+        if candidate_haps.len() >= 16 {
+            break;
+        }
+    }
+
+    // 3. Soft-clip tandem duplication (ITD) & large deletion rescue (support-ranked!)
+    for hap in synthesize_clip_itd_and_del_haplotypes(&ref_hap, win_s, unpacked) {
+        if seen_haps.insert(hap.clone()) {
+            candidate_haps.push(hap);
+        }
+    }
+
+    if candidate_haps.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    score_candidate_haps_window(
+        target,
+        target_id,
+        win_s,
+        win_e,
+        &ref_hap,
+        &candidate_haps,
+        tile_scales,
+        unpacked,
+        min_alt,
+        collect_probes,
+        None,
+        hmm_scratch,
+    )
+}
+
+/// Shared fragment-level multi-haplotype Pair-HMM marginalizer used by both standard active-region
+/// assembly (`assemble_one_window`) and matched-normal tumor-haplotype verification (`verify_probe_window`).
+#[allow(clippy::too_many_arguments)]
+fn score_candidate_haps_window(
+    target: &crate::index::TargetRecord,
+    target_id: u32,
+    win_s: u32,
+    win_e: u32,
+    ref_hap: &[u8],
+    candidate_haps: &[Vec<u8>],
+    tile_scales: &FxHashMap<u16, (f64, f64)>,
+    unpacked: &[(Vec<u8>, Vec<u8>, CompactReadMeta)],
+    min_alt: u32,
+    collect_probes: bool,
+    only_edits: Option<&FxHashSet<AtomicEditKey>>,
+    hmm_scratch: &mut PairHmmScratch,
+) -> (Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>) {
+    // Dynamic tight Pair-HMM band sizing: ±16 bp for short indels (<=6 bp), widening to cover ITDs/large dels
+    let max_cand_delta = candidate_haps
+        .iter()
+        .map(|h| h.len().abs_diff(ref_hap.len()))
+        .max()
+        .unwrap_or(0);
+    let band = if max_cand_delta <= 6 {
+        16usize
+    } else {
+        (24usize.max(max_cand_delta + 16)).min(160)
+    };
+
+    // Group reads by `frag_id` so overlapping R1/R2 pairs are scored jointly ONCE per molecule!
+    // Deduplicate identical read placements that were buffered into multiple adjacent tiles.
+    let mut by_frag: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    let mut frag_order: Vec<u32> = Vec::new();
+    for (idx_r, (_, _, r)) in unpacked.iter().enumerate() {
+        if r.frag_id == 0 {
+            // Standalone synthetic/test read without frag_id -> unique synthetic key
+            let synth = u32::MAX - (idx_r as u32);
+            frag_order.push(synth);
+            by_frag.insert(synth, vec![idx_r]);
+        } else {
+            let entry = by_frag.entry(r.frag_id).or_insert_with(|| {
+                frag_order.push(r.frag_id);
+                Vec::with_capacity(2)
+            });
+            // Avoid duplicate copies of the exact same mate stored across adjacent tiles
+            let dup_same_mate = entry.iter().any(|&prev_i| {
+                let pm = unpacked[prev_i].2;
+                pm.local_start == r.local_start
+                    && pm.seq_len == r.seq_len
+                    && pm.is_rc() == r.is_rc()
+                    && pm.left_clip == r.left_clip
+            });
+            if !dup_same_mate {
+                entry.push(idx_r);
+            }
+        }
+    }
+
+    // Pre-decompose each candidate haplotype into atomic edits BEFORE Pair-HMM scoring so we can
+    // perform true GATK ReadLikelihoods.marginalize per-edit likelihood ratio scoring:
+    //   delta_E = max_{h carries E} LL(frag | h) - max(LL(frag | REF), max_{h omits E} LL(frag | h))
+    // This eliminates false drops when two haplotypes share the same indel + differ at a distant SNP!
+    #[derive(Default)]
+    struct AtomicEditSpec {
+        rel_pos: usize,
+        ref_a: Vec<u8>,
+        alt_a: Vec<u8>,
+        is_itd: bool,
+        carrying_haps: Vec<usize>,
+        alt_cnt_raw: u32,
+        alt_cnt_scaled: f64,
+        ref_local: u32,
+        ref_local_scaled: f64,
+        alt_fwd: u32,
+        alt_rev: u32,
+        alt_f1r2: u32,
+        alt_f2r1: u32,
+        bq_sum: f64,
+        mapq_sum: f64,
+        lod_sum: f64,
+    }
+    let mut edit_index: FxHashMap<(usize, Vec<u8>, Vec<u8>), usize> = FxHashMap::default();
+    let mut edit_specs: Vec<AtomicEditSpec> = Vec::new();
+    for (hi, alt_hap) in candidate_haps.iter().enumerate() {
+        let edits = diff_haplotypes_minimal(ref_hap, alt_hap);
+        for (rel_pos, ref_a, alt_a) in edits {
+            if ref_a.len() == 1 && alt_a.len() == 1 {
+                continue;
+            }
+            if let Some(filter) = only_edits {
+                if !filter.contains(&(rel_pos, ref_a.clone(), alt_a.clone())) {
+                    continue;
+                }
+            }
+            let is_itd = alt_a.len() > ref_a.len() + 18
+                && is_tandem_dup(ref_hap, rel_pos + 1, &alt_a[1..]);
+            let key = (rel_pos, ref_a.clone(), alt_a.clone());
+            let ei = match edit_index.get(&key) {
+                Some(&idx_e) => idx_e,
+                None => {
+                    let idx_e = edit_specs.len();
+                    edit_index.insert(key, idx_e);
+                    edit_specs.push(AtomicEditSpec {
+                        rel_pos,
+                        ref_a,
+                        alt_a,
+                        is_itd,
+                        ..AtomicEditSpec::default()
+                    });
+                    idx_e
+                }
+            };
+            if !edit_specs[ei].carrying_haps.contains(&hi) {
+                edit_specs[ei].carrying_haps.push(hi);
+            }
+            edit_specs[ei].is_itd |= is_itd;
+        }
+    }
+    if edit_specs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let n_alts = candidate_haps.len();
+    let mut alt_lls = vec![0.0f64; n_alts];
+
+    for fid in frag_order {
+        let mate_indices = &by_frag[&fid];
+        let mut ll_ref_frag = 0.0f64;
+        alt_lls.fill(0.0);
+        let mut any_scored = false;
+        let mut frag_span_s = usize::MAX;
+        let mut frag_span_e = 0usize;
+        let mut rep_meta = unpacked[mate_indices[0]].2;
+        let mut best_mate_bq = 0u64;
+        let mut frag_mean_q_sum = 0u64;
+        let mut frag_scored_mates = 0u64;
+
+        for &mi in mate_indices {
+            let (seq, qual, r) = &unpacked[mi];
+            // Account for left_clip when computing unclipped read start relative to target,
+            // and trim Illumina adapter / NovaSeq poly-G clip tails (preserving genuine genomic clips!).
+            let unclipped_start = r.local_start as i64 - r.left_clip as i64;
+            let mut q_s = (win_s as i64 - unclipped_start).max(0) as usize;
+            let mut q_e = (win_e as i64 - unclipped_start).max(0) as usize;
+            q_s = q_s.min(seq.len());
+            q_e = q_e.min(seq.len());
+            if r.left_clip >= 6
+                && (r.left_clip as usize) <= seq.len()
+                && is_adapter_or_polyg_clip(&seq[..r.left_clip as usize])
+            {
+                q_s = q_s.max(r.left_clip as usize);
+            }
+            if r.right_clip >= 6
+                && (r.right_clip as usize) <= seq.len()
+                && is_adapter_or_polyg_clip(&seq[seq.len() - r.right_clip as usize..])
+            {
+                q_e = q_e.min(seq.len() - r.right_clip as usize);
+            }
+            if q_e <= q_s + 20 {
+                continue;
+            }
+            let q_sub = &seq[q_s..q_e];
+            let qual_sub = &qual[q_s..q_e];
+            let approx_off = ((unclipped_start + q_s as i64) - win_s as i64).max(0) as usize;
+            let span_s = approx_off.min(ref_hap.len());
+            let span_e = (approx_off + (q_e - q_s)).min(ref_hap.len());
+            frag_span_s = frag_span_s.min(span_s);
+            frag_span_e = frag_span_e.max(span_e);
+
+            let ll_r = pair_hmm_log_lik_banded(q_sub, qual_sub, ref_hap, approx_off, band, hmm_scratch);
+            ll_ref_frag += ll_r;
+            for (hi, alt_hap) in candidate_haps.iter().enumerate() {
+                alt_lls[hi] +=
+                    pair_hmm_log_lik_banded(q_sub, qual_sub, alt_hap, approx_off, band, hmm_scratch);
+            }
+            let mean_q = qual_sub.iter().map(|&q| q as u64).sum::<u64>() / qual_sub.len() as u64;
+            frag_mean_q_sum += mean_q;
+            frag_scored_mates += 1;
+            if !any_scored || mean_q > best_mate_bq || (mean_q == best_mate_bq && r.is_event() && !rep_meta.is_event()) {
+                best_mate_bq = mean_q;
+                rep_meta = *r;
+            }
+            any_scored = true;
+        }
+
+        if !any_scored {
+            continue;
+        }
+
+        let (event_scale, ref_scale) = tile_scales.get(&rep_meta.tile_idx).copied().unwrap_or((1.0, 1.0));
+        let scale = if rep_meta.is_event() { event_scale } else { ref_scale };
+        let strand_rc = if mate_indices.len() == 2 {
+            let m0 = unpacked[mate_indices[0]].2;
+            let m1 = unpacked[mate_indices[1]].2;
+            if m0.is_rc() != m1.is_rc() {
+                // Both + and - mates cover this fragment; use a deterministic alias-free
+                // Fibonacci parity bit so periodic fragment IDs never alias to one strand.
+                (fid.wrapping_mul(0x9E37_79B9) >> 31) != 0
+            } else {
+                rep_meta.is_rc()
+            }
+        } else {
+            rep_meta.is_rc()
+        };
+        let mean_q = (frag_mean_q_sum / frag_scored_mates.max(1)) as f64;
+
+        // Per-atomic-edit marginalization across all candidate haplotypes!
+        for es in &mut edit_specs {
+            let edit_end = es.rel_pos + es.ref_a.len();
+            if frag_span_s > es.rel_pos + 2 || frag_span_e + 2 < edit_end {
+                continue;
+            }
+            let mut ll_with = f64::NEG_INFINITY;
+            let mut ll_without = ll_ref_frag;
+            for (hi, &ll) in alt_lls.iter().enumerate() {
+                if es.carrying_haps.contains(&hi) {
+                    if ll > ll_with {
+                        ll_with = ll;
+                    }
+                } else if ll > ll_without {
+                    ll_without = ll;
+                }
+            }
+            let delta = ll_with - ll_without;
+            let is_snv = es.ref_a.len() == 1 && es.alt_a.len() == 1;
+            // For 1-bp SNVs, require delta > 3.5 (~BQ >= 12 / 15 Phred) to reject low-BQ noise;
+            // for indels/MNVs/ITDs, delta > 1.2 (~5.2 Phred).
+            let alt_thresh = if is_snv { 3.5 } else { 1.2 };
+            let ref_thresh = if is_snv { -3.5 } else { -0.5 };
+            if delta > alt_thresh {
+                es.alt_cnt_raw += 1;
+                es.alt_cnt_scaled += scale;
+                es.lod_sum += delta / std::f64::consts::LN_10;
+                if strand_rc {
+                    es.alt_rev += 1;
+                } else {
+                    es.alt_fwd += 1;
+                }
+                if rep_meta.is_paired() {
+                    if rep_meta.is_f1r2() {
+                        es.alt_f1r2 += 1;
+                    } else {
+                        es.alt_f2r1 += 1;
+                    }
+                }
+                es.bq_sum += mean_q * scale;
+                es.mapq_sum += (rep_meta.mapq as f64) * scale;
+            } else if delta <= ref_thresh && frag_span_s <= es.rel_pos && frag_span_e >= edit_end {
+                es.ref_local += 1;
+                es.ref_local_scaled += scale;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut winning_hap_indices: FxHashSet<usize> = FxHashSet::default();
+    for es in edit_specs {
+        // Require unscaled raw fragment support >= min_alt so 1-read saturated-tile artifacts
+        // cannot scale past min_alt!
+        if es.alt_cnt_raw < min_alt {
+            continue;
+        }
+        let is_non_snv = !(es.ref_a.len() == 1 && es.alt_a.len() == 1);
+        if collect_probes && is_non_snv {
+            for &hi in &es.carrying_haps {
+                winning_hap_indices.insert(hi);
+            }
+        }
+        let scaled_alt = es.alt_cnt_scaled.round() as u32;
+        let scaled_ref = es.ref_local_scaled.round() as u32;
+        // Never extrapolate sub-4 raw fragments upward into high-TLOD calls!
+        let final_alt = if es.alt_cnt_raw < 4 {
+            es.alt_cnt_raw
+        } else {
+            scaled_alt.max(es.alt_cnt_raw)
+        };
+        let mean_bq_eff = if es.alt_cnt_scaled > 0.0 {
+            (es.bq_sum / es.alt_cnt_scaled).clamp(0.0, 60.0)
+        } else {
+            25.0
+        };
+        let mean_mapq_eff = if es.alt_cnt_scaled > 0.0 {
+            (es.mapq_sum / es.alt_cnt_scaled).clamp(0.0, 60.0)
+        } else {
+            60.0
+        };
+        let genomic_pos = target.padded_start + win_s + es.rel_pos as u32;
+        out.push(AssembledVariant {
+            chrom_id: target.chrom_id,
+            target_id,
+            pos: genomic_pos,
+            ref_allele: es.ref_a,
+            alt_allele: es.alt_a,
+            alt_count: final_alt,
+            ref_count_local: scaled_ref.max(es.ref_local),
+            alt_fwd: es.alt_fwd,
+            alt_rev: es.alt_rev,
+            alt_f1r2: es.alt_f1r2,
+            alt_f2r1: es.alt_f2r1,
+            bq_sum: (mean_bq_eff * final_alt as f64).round() as u64,
+            mapq_sum: (mean_mapq_eff * final_alt as f64).round() as u64,
+            haplotype_lod: es.lod_sum,
+            is_itd: es.is_itd,
+        });
+    }
+    let mut probes = Vec::new();
+    if collect_probes && !winning_hap_indices.is_empty() {
+        let mut his: Vec<usize> = winning_hap_indices.into_iter().collect();
+        his.sort_unstable();
+        for hi in his {
+            probes.push(TumorHaplotypeProbe {
+                target_id,
+                win_s,
+                win_e,
+                alt_hap: candidate_haps[hi].clone(),
+            });
+        }
+    }
+    (out, probes)
+}
+
+#[inline]
+fn encode_kmer_2bit(seq: &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for &b in seq {
+        let c = base_to_2bit(b);
+        if c >= 4 {
+            return None;
+        }
+        v = (v << 2) | (c as u64);
+    }
+    Some(v)
+}
+
+/// Zero-clone in-place backtracking local de Bruijn graph assembler over 2-bit `u64` `(k-1)`-mers
+/// with scaled step budget (`4000.max(ref_hap.len() * 8)`).
+fn assemble_local_dbg(
+    ref_hap: &[u8],
+    reads: &[(Vec<u8>, Vec<u8>, CompactReadMeta)],
+    k: usize,
+    min_edge_cnt: usize,
+) -> Vec<Vec<u8>> {
+    if ref_hap.len() < k + 2 || k > 31 {
+        return Vec::new();
+    }
+    let node_k = k - 1;
+    let node_mask = (1u64 << (2 * node_k)) - 1;
+    let k_mask = (1u64 << (2 * k)) - 1;
+
+    let mut kmer_cnt: FxHashMap<u64, u32> = FxHashMap::default();
+    for (seq, _, _) in reads {
+        if seq.len() < k {
+            continue;
+        }
+        let mut cur = 0u64;
+        let mut valid = 0usize;
+        for &b in seq {
+            let c = base_to_2bit(b);
+            if c >= 4 {
+                cur = 0;
+                valid = 0;
+                continue;
+            }
+            cur = ((cur << 2) | (c as u64)) & k_mask;
+            valid += 1;
+            if valid >= k {
+                *kmer_cnt.entry(cur).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut adj: FxHashMap<u64, [u32; 4]> = FxHashMap::default();
+    {
+        let mut cur = 0u64;
+        let mut valid = 0usize;
+        for &b in ref_hap {
+            let c = base_to_2bit(b);
+            if c >= 4 {
+                cur = 0;
+                valid = 0;
+                continue;
+            }
+            cur = ((cur << 2) | (c as u64)) & k_mask;
+            valid += 1;
+            if valid >= k {
+                let node = (cur >> 2) & node_mask;
+                let edge_b = (cur & 3) as usize;
+                let slot = adj.entry(node).or_insert([0; 4]);
+                slot[edge_b] = slot[edge_b].max(1000);
+            }
+        }
+    }
+    for (km, cnt) in kmer_cnt {
+        if (cnt as usize) >= min_edge_cnt {
+            let node = (km >> 2) & node_mask;
+            let edge_b = (km & 3) as usize;
+            let slot = adj.entry(node).or_insert([0; 4]);
+            slot[edge_b] = slot[edge_b].max(cnt);
+        }
+    }
+
+    let Some(start_node) = encode_kmer_2bit(&ref_hap[..node_k]) else {
+        return Vec::new();
+    };
+    let Some(end_node) = encode_kmer_2bit(&ref_hap[ref_hap.len() - node_k..]) else {
+        return Vec::new();
+    };
+
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    let mut cur_seq: Vec<u8> = ref_hap[..node_k].to_vec();
+    let mut visited: FxHashSet<u64> = FxHashSet::default();
+    visited.insert(start_node);
+
+    let max_len = ref_hap.len() + 180;
+    let step_cap = 4000usize.max(ref_hap.len() * 8);
+    let mut steps = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        node: u64,
+        end_node: u64,
+        node_mask: u64,
+        max_len: usize,
+        step_cap: usize,
+        ref_hap: &[u8],
+        adj: &FxHashMap<u64, [u32; 4]>,
+        cur_seq: &mut Vec<u8>,
+        visited: &mut FxHashSet<u64>,
+        paths: &mut Vec<Vec<u8>>,
+        steps: &mut usize,
+    ) {
+        *steps += 1;
+        if *steps > step_cap || paths.len() >= 12 {
+            return;
+        }
+        if node == end_node && cur_seq.len() > ref_hap.len().saturating_sub(100) {
+            if cur_seq.as_slice() != ref_hap {
+                paths.push(cur_seq.clone());
+            }
+            return;
+        }
+        if cur_seq.len() >= max_len {
+            return;
+        }
+        let Some(&weights) = adj.get(&node) else {
+            return;
+        };
+        let mut order = [0usize, 1, 2, 3];
+        order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+        for b_idx in order {
+            if weights[b_idx] == 0 {
+                break;
+            }
+            let next_node = ((node << 2) | (b_idx as u64)) & node_mask;
+            if visited.contains(&next_node) {
+                continue;
+            }
+            visited.insert(next_node);
+            cur_seq.push(decode_base_2bit(b_idx as u8));
+            dfs(
+                next_node, end_node, node_mask, max_len, step_cap, ref_hap, adj, cur_seq, visited,
+                paths, steps,
+            );
+            cur_seq.pop();
+            visited.remove(&next_node);
+            if *steps > step_cap || paths.len() >= 6 {
+                return;
+            }
+        }
+    }
+
+    dfs(
+        start_node,
+        end_node,
+        node_mask,
+        max_len,
+        step_cap,
+        ref_hap,
+        &adj,
+        &mut cur_seq,
+        &mut visited,
+        &mut paths,
+        &mut steps,
+    );
+    paths
+}
+
+/// Probe a single soft-clipped read for ITD or large-deletion events `(rel_anchor, delta_len)`.
+fn probe_clip_indel_events(
+    ref_hap: &[u8],
+    win_s: u32,
+    seq: &[u8],
+    r: CompactReadMeta,
+) -> smallvec::SmallVec<[(usize, i16); 2]> {
+    let mut events = smallvec::SmallVec::new();
+    if r.right_clip >= 12 && seq.len() > r.right_clip as usize + 15 {
+        let clip_len = r.right_clip as usize;
+        let clip_seq = &seq[seq.len() - clip_len..];
+        let anchor_end = (r.local_start.saturating_sub(win_s) as usize
+            + (seq.len() - r.left_clip as usize - clip_len))
+            .min(ref_hap.len());
+        let probe = &clip_seq[..12.min(clip_seq.len())];
+        if !probe.contains(&b'N') {
+            let mut best_hit: Option<(usize, usize)> = None;
+            for hit in memchr::memmem::find_iter(ref_hap, probe) {
+                let d = hit.abs_diff(anchor_end);
+                let valid = (hit < anchor_end && (15..=180).contains(&(anchor_end - hit)))
+                    || (hit > anchor_end + 10 && hit - anchor_end <= 120);
+                if valid && best_hit.is_none_or(|(_, bd)| d < bd) {
+                    best_hit = Some((hit, d));
+                }
+            }
+            if let Some((hit, _)) = best_hit {
+                if hit < anchor_end {
+                    events.push((anchor_end, (anchor_end - hit) as i16));
+                } else {
+                    events.push((anchor_end, -((hit - anchor_end) as i16)));
+                }
+            }
+        }
+    }
+    if r.left_clip >= 12 && seq.len() > r.left_clip as usize + 15 {
+        let clip_len = r.left_clip as usize;
+        let clip_seq = &seq[..clip_len];
+        let anchor_start = r.local_start.saturating_sub(win_s) as usize;
+        if anchor_start < ref_hap.len() {
+            let probe = &clip_seq[clip_len.saturating_sub(12)..];
+            if !probe.contains(&b'N') {
+                let mut best_hit: Option<(usize, usize)> = None;
+                for hit in memchr::memmem::find_iter(ref_hap, probe) {
+                    let hit_end = hit + probe.len();
+                    let d = hit_end.abs_diff(anchor_start);
+                    let valid = (hit_end > anchor_start
+                        && (15..=180).contains(&(hit_end - anchor_start)))
+                        || (hit_end + 10 < anchor_start && anchor_start - hit_end <= 120);
+                    if valid && best_hit.is_none_or(|(_, bd)| d < bd) {
+                        best_hit = Some((hit_end, d));
+                    }
+                }
+                if let Some((hit_end, _)) = best_hit {
+                    if hit_end > anchor_start {
+                        events.push((anchor_start, (hit_end - anchor_start) as i16));
+                    } else {
+                        events.push((hit_end, -((anchor_start - hit_end) as i16)));
+                    }
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Support-ranked soft-clip ITD & large deletion haplotype synthesizer (nearest-hit `find_iter`).
+fn synthesize_clip_itd_and_del_haplotypes(
+    ref_hap: &[u8],
+    win_s: u32,
+    reads: &[(Vec<u8>, Vec<u8>, CompactReadMeta)],
+) -> Vec<Vec<u8>> {
+    let mut counts: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
+    for (seq, _, r) in reads {
+        if r.right_clip >= 12 && seq.len() > r.right_clip as usize + 15 {
+            let clip_len = r.right_clip as usize;
+            let clip_seq = &seq[seq.len() - clip_len..];
+            let anchor_end = (r.local_start.saturating_sub(win_s) as usize
+                + (seq.len() - r.left_clip as usize - clip_len))
+                .min(ref_hap.len());
+            let probe = &clip_seq[..12.min(clip_seq.len())];
+            if !probe.contains(&b'N') {
+                let mut best_hit: Option<(usize, usize)> = None;
+                for hit in memchr::memmem::find_iter(ref_hap, probe) {
+                    let d = hit.abs_diff(anchor_end);
+                    let valid = (hit < anchor_end && (15..=180).contains(&(anchor_end - hit)))
+                        || (hit > anchor_end + 10 && hit - anchor_end <= 120);
+                    if valid && best_hit.is_none_or(|(_, bd)| d < bd) {
+                        best_hit = Some((hit, d));
+                    }
+                }
+                if let Some((hit, _)) = best_hit {
+                    let hap = if hit < anchor_end {
+                        let dup = &ref_hap[hit..anchor_end];
+                        let mut h = Vec::with_capacity(ref_hap.len() + dup.len());
+                        h.extend_from_slice(&ref_hap[..anchor_end]);
+                        h.extend_from_slice(dup);
+                        h.extend_from_slice(&ref_hap[anchor_end..]);
+                        h
+                    } else {
+                        let mut h = Vec::with_capacity(ref_hap.len());
+                        h.extend_from_slice(&ref_hap[..anchor_end]);
+                        h.extend_from_slice(&ref_hap[hit..]);
+                        h
+                    };
+                    *counts.entry(hap).or_insert(0) += 1;
+                }
+            }
+        }
+        if r.left_clip >= 12 && seq.len() > r.left_clip as usize + 15 {
+            let clip_len = r.left_clip as usize;
+            let clip_seq = &seq[..clip_len];
+            let anchor_start = r.local_start.saturating_sub(win_s) as usize;
+            if anchor_start < ref_hap.len() {
+                let probe = &clip_seq[clip_len.saturating_sub(12)..];
+                if !probe.contains(&b'N') {
+                    let mut best_hit: Option<(usize, usize)> = None;
+                    for hit in memchr::memmem::find_iter(ref_hap, probe) {
+                        let hit_end = hit + probe.len();
+                        let d = hit_end.abs_diff(anchor_start);
+                        let valid = (hit_end > anchor_start
+                            && (15..=180).contains(&(hit_end - anchor_start)))
+                            || (hit_end + 10 < anchor_start && anchor_start - hit_end <= 120);
+                        if valid && best_hit.is_none_or(|(_, bd)| d < bd) {
+                            best_hit = Some((hit_end, d));
+                        }
+                    }
+                    if let Some((hit_end, _)) = best_hit {
+                        let hap = if hit_end > anchor_start {
+                            let dup = &ref_hap[anchor_start..hit_end];
+                            let mut h = Vec::with_capacity(ref_hap.len() + dup.len());
+                            h.extend_from_slice(&ref_hap[..anchor_start]);
+                            h.extend_from_slice(dup);
+                            h.extend_from_slice(&ref_hap[anchor_start..]);
+                            h
+                        } else {
+                            let mut h = Vec::with_capacity(ref_hap.len());
+                            h.extend_from_slice(&ref_hap[..hit_end]);
+                            h.extend_from_slice(&ref_hap[anchor_start..]);
+                            h
+                        };
+                        *counts.entry(hap).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(Vec<u8>, u32)> = counts.into_iter().collect();
+    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.into_iter().take(4).map(|(h, _)| h).collect()
+}
+
+fn is_tandem_dup(ref_hap: &[u8], pos: usize, ins: &[u8]) -> bool {
+    if ins.len() < 12 {
+        return false;
+    }
+    let check_s = pos.saturating_sub(ins.len() + 4);
+    let check_e = (pos + ins.len() + 4).min(ref_hap.len());
+    memchr::memmem::find(&ref_hap[check_s..check_e], &ins[..12]).is_some()
+}
+
+pub fn pair_hmm_log_lik(q: &[u8], qual: &[u8], h: &[u8], approx_h_start: usize) -> f64 {
+    let mut scratch = PairHmmScratch::new();
+    pair_hmm_log_lik_banded(q, qual, h, approx_h_start, 40, &mut scratch)
+}
+
+pub fn pair_hmm_log_lik_with_scratch(
+    q: &[u8],
+    qual: &[u8],
+    h: &[u8],
+    approx_h_start: usize,
+    scratch: &mut PairHmmScratch,
+) -> f64 {
+    pair_hmm_log_lik_banded(q, qual, h, approx_h_start, 40, scratch)
+}
+
+pub fn pair_hmm_log_lik_banded(
+    q: &[u8],
+    qual: &[u8],
+    h: &[u8],
+    approx_h_start: usize,
+    band: usize,
+    scratch: &mut PairHmmScratch,
+) -> f64 {
+    let m = q.len();
+    let n = h.len();
+    if m == 0 || n == 0 {
+        return -1e9;
+    }
+
+    let mut center_shift = approx_h_start as i32;
+    if m >= 20 {
+        let mut best_dist = i32::MAX;
+        for &probe_off in &[0usize, m / 2 - 5, m - 11] {
+            let needle = &q[probe_off..probe_off + 11];
+            if needle.contains(&b'N') {
+                continue;
+            }
+            for pos in memchr::memmem::find_iter(h, needle).take(4) {
+                let cand = pos as i32 - probe_off as i32;
+                let dist = (cand - approx_h_start as i32).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    center_shift = cand;
+                }
+            }
+        }
+    }
+
+    // Exact 0-mismatch fast-path: if `q` matches `h[cs..cs+m]` identically with no `N`,
+    // gap-path probability mass is < 1e-4, so exact log-likelihood is computed in O(m) without DP!
+    if center_shift >= 0 {
+        let cs = center_shift as usize;
+        if cs + m <= n && q == &h[cs..cs + m] && !q.contains(&b'N') {
+            const LN_STAY_M: f64 = -0.0002;
+            let mut ll = (m as f64) * LN_STAY_M;
+            for i in 0..m {
+                let q_idx = (qual.get(i).copied().unwrap_or(25) as usize).min(63);
+                ll += scratch.ln_match[q_idx];
+            }
+            return ll;
+        }
+    }
+
+    // Linear-probability-space GATK-style banded Pair-HMM (ZERO exp()/ln() inside DP loop!):
+    // Initialized at `INIT_SCALE = 1e200` and dynamically rescaled by `1e200` if row_max < 1e-100.
+    let width = 2 * band + 1;
+    const INIT_SCALE: f64 = 1e200;
+    const LN_INIT_SCALE: f64 = 200.0 * std::f64::consts::LN_10;
+    const P_GAP_OPEN: f64 = 1.0e-4; // exp(-9.21034)
+    const P_GAP_EXT: f64 = 0.1; // exp(-ln(10))
+    const P_STAY_M: f64 = 0.999_800_019_998_666_7; // exp(-0.0002)
+    const P_GAP_TO_M: f64 = 0.900_000_464_644_940_2; // exp(-0.10536)
+    const P_INS_EMIT: f64 = 0.25;
+
+    scratch.cur_m.clear();
+    scratch.cur_m.resize(width, 0.0);
+    scratch.cur_i.clear();
+    scratch.cur_i.resize(width, 0.0);
+    scratch.cur_d.clear();
+    scratch.cur_d.resize(width, 0.0);
+    scratch.prev_m.clear();
+    scratch.prev_m.resize(width, 0.0);
+    scratch.prev_i.clear();
+    scratch.prev_i.resize(width, 0.0);
+    scratch.prev_d.clear();
+    scratch.prev_d.resize(width, 0.0);
+
+    for (b, slot) in scratch.cur_m.iter_mut().enumerate().take(width) {
+        let j = center_shift + (b as i32 - band as i32);
+        if j >= 0 && j <= n as i32 {
+            *slot = INIT_SCALE;
+        }
+    }
+
+    let mut ln_scale_accum = LN_INIT_SCALE;
+
+    for i in 1..=m {
+        std::mem::swap(&mut scratch.prev_m, &mut scratch.cur_m);
+        std::mem::swap(&mut scratch.prev_i, &mut scratch.cur_i);
+        std::mem::swap(&mut scratch.prev_d, &mut scratch.cur_d);
+        scratch.cur_m.fill(0.0);
+        scratch.cur_i.fill(0.0);
+        scratch.cur_d.fill(0.0);
+
+        let qb = q[i - 1];
+        let q_idx = (qual.get(i - 1).copied().unwrap_or(25) as usize).min(63);
+        let p_match = scratch.p_match[q_idx];
+        let p_mismatch = scratch.p_mismatch[q_idx];
+
+        let base_j = (i as i32) + center_shift - (band as i32);
+        let b_lo = (1 - base_j).clamp(0, width as i32) as usize;
+        let b_hi = (n as i32 - base_j + 1).clamp(0, width as i32) as usize;
+        let mut row_max = 0.0f64;
+
+        for b in b_lo..b_hi {
+            let j = (base_j + b as i32) as usize;
+            let hb = h[j - 1];
+            let emit = if qb == b'N' || hb == b'N' {
+                P_INS_EMIT
+            } else if qb == hb {
+                p_match
+            } else {
+                p_mismatch
+            };
+
+            let cm = emit
+                * (scratch.prev_m[b] * P_STAY_M
+                    + (scratch.prev_i[b] + scratch.prev_d[b]) * P_GAP_TO_M);
+            scratch.cur_m[b] = cm;
+
+            let ci = if b + 1 < width {
+                P_INS_EMIT
+                    * (scratch.prev_m[b + 1] * P_GAP_OPEN + scratch.prev_i[b + 1] * P_GAP_EXT)
+            } else {
+                0.0
+            };
+            scratch.cur_i[b] = ci;
+
+            let cd = if b > 0 {
+                scratch.cur_m[b - 1] * P_GAP_OPEN + scratch.cur_d[b - 1] * P_GAP_EXT
+            } else {
+                0.0
+            };
+            scratch.cur_d[b] = cd;
+
+            let m3 = cm.max(ci).max(cd);
+            if m3 > row_max {
+                row_max = m3;
+            }
+        }
+
+        if row_max > 0.0 && row_max < 1e-100 {
+            for b in b_lo..b_hi {
+                scratch.cur_m[b] *= INIT_SCALE;
+                scratch.cur_i[b] *= INIT_SCALE;
+                scratch.cur_d[b] *= INIT_SCALE;
+            }
+            ln_scale_accum += LN_INIT_SCALE;
+        }
+    }
+
+    let mut best = 0.0f64;
+    for b in 0..width {
+        let v = scratch.cur_m[b].max(scratch.cur_i[b]).max(scratch.cur_d[b]);
+        if v > best {
+            best = v;
+        }
+    }
+    if best <= 0.0 {
+        -1e18
+    } else {
+        best.ln() - ln_scale_accum
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum AlignStep {
+    Match,
+    Mismatch,
+    Del, // consumes ref only
+    Ins, // consumes alt only
+}
+
+/// Extract minimal, left-aligned, parsimonious atomic variant representation(s) `(rel_pos, ref, alt)`
+/// using affine-gap global Needleman-Wunsch alignment over the trimmed differing span.
+/// Cleanly decomposes phased SNPs + indels and opposite-length indels without collapsing them!
+pub fn diff_haplotypes_minimal(ref_hap: &[u8], alt_hap: &[u8]) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+    if ref_hap == alt_hap {
+        return Vec::new();
+    }
+
+    // Trim exact common prefix & suffix first so DP runs only over the minimal differing core.
+    let mut prefix = 0usize;
+    let min_len = ref_hap.len().min(alt_hap.len());
+    while prefix < min_len && ref_hap[prefix] == alt_hap[prefix] {
+        prefix += 1;
+    }
+    let mut r_end = ref_hap.len();
+    let mut a_end = alt_hap.len();
+    while r_end > prefix && a_end > prefix && ref_hap[r_end - 1] == alt_hap[a_end - 1] {
+        r_end -= 1;
+        a_end -= 1;
+    }
+
+    // Fast path for a pure single insertion or pure single deletion (zero mismatches inside span)
+    if prefix == r_end || prefix == a_end {
+        return vec![left_align_atomic_edit(ref_hap, prefix, r_end, &alt_hap[prefix..a_end])];
+    }
+
+    let r_sub = &ref_hap[prefix..r_end];
+    let a_sub = &alt_hap[prefix..a_end];
+    let nr = r_sub.len();
+    let na = a_sub.len();
+
+    // Fast path for pure equal-length short substitutions (<= 6 bp)
+    if nr == na && nr <= 6 {
+        return decompose_equal_len_span(ref_hap, alt_hap, prefix, r_end);
+    }
+
+    // Affine-gap global Needleman-Wunsch DP on (r_sub, a_sub)
+    let neg_inf: i32 = -1_000_000_000;
+    const MATCH: i32 = 2;
+    const MISMATCH: i32 = -4;
+    const GAP_OPEN: i32 = -6;
+    const GAP_EXT: i32 = -1;
+
+    let cols = na + 1;
+    // If span is huge (> 1200 bp, rare), fall back to single minimal edit
+    if (nr + 1) * cols > 1_500_000 {
+        return vec![left_align_atomic_edit(ref_hap, prefix, r_end, a_sub)];
+    }
+
+    let mut m_dp = vec![neg_inf; (nr + 1) * cols];
+    let mut d_dp = vec![neg_inf; (nr + 1) * cols];
+    let mut i_dp = vec![neg_inf; (nr + 1) * cols];
+    // Backtrack state encoded as: bits 0..2 = prev state (0=M,1=D,2=I) for M, bits 2..4 for D, bits 4..6 for I
+    let mut bt = vec![0u8; (nr + 1) * cols];
+
+    m_dp[0] = 0;
+    for j in 1..=na {
+        i_dp[j] = GAP_OPEN + (j as i32) * GAP_EXT;
+        bt[j] |= if j == 1 { 0 } else { 2 << 4 };
+    }
+    for i in 1..=nr {
+        d_dp[i * cols] = GAP_OPEN + (i as i32) * GAP_EXT;
+        bt[i * cols] |= if i == 1 { 0 } else { 1 << 2 };
+    }
+
+    for i in 1..=nr {
+        let rb = r_sub[i - 1];
+        for j in 1..=na {
+            let idx = i * cols + j;
+            let up = (i - 1) * cols + j;
+            let left = i * cols + (j - 1);
+            let diag = (i - 1) * cols + (j - 1);
+
+            // D state (deletion from ref: consumes r_sub[i-1])
+            let d_from_m = m_dp[up] + GAP_OPEN + GAP_EXT;
+            let d_from_d = d_dp[up] + GAP_EXT;
+            let (d_val, d_prev) = if d_from_d >= d_from_m {
+                (d_from_d, 1u8)
+            } else {
+                (d_from_m, 0u8)
+            };
+            d_dp[idx] = d_val;
+
+            // I state (insertion into alt: consumes a_sub[j-1])
+            let i_from_m = m_dp[left] + GAP_OPEN + GAP_EXT;
+            let i_from_i = i_dp[left] + GAP_EXT;
+            let (i_val, i_prev) = if i_from_i >= i_from_m {
+                (i_from_i, 2u8)
+            } else {
+                (i_from_m, 0u8)
+            };
+            i_dp[idx] = i_val;
+
+            // M state (match or mismatch)
+            let sub_s = if rb == a_sub[j - 1] { MATCH } else { MISMATCH };
+            let mut m_best = m_dp[diag];
+            let mut m_prev = 0u8;
+            if d_dp[diag] > m_best {
+                m_best = d_dp[diag];
+                m_prev = 1;
+            }
+            if i_dp[diag] > m_best {
+                m_best = i_dp[diag];
+                m_prev = 2;
+            }
+            m_dp[idx] = m_best + sub_s;
+            bt[idx] = m_prev | (d_prev << 2) | (i_prev << 4);
+        }
+    }
+
+    // Backtrack from (nr, na)
+    let end_idx = nr * cols + na;
+    let mut state = 0u8;
+    let mut best_end = m_dp[end_idx];
+    if d_dp[end_idx] > best_end {
+        best_end = d_dp[end_idx];
+        state = 1;
+    }
+    if i_dp[end_idx] > best_end {
+        state = 2;
+    }
+
+    let mut steps: Vec<AlignStep> = Vec::with_capacity(nr + na);
+    let mut ci = nr;
+    let mut cj = na;
+    while ci > 0 || cj > 0 {
+        let code = bt[ci * cols + cj];
+        match state {
+            0 => {
+                let prev = code & 3;
+                let step = if r_sub[ci - 1] == a_sub[cj - 1] {
+                    AlignStep::Match
+                } else {
+                    AlignStep::Mismatch
+                };
+                steps.push(step);
+                ci -= 1;
+                cj -= 1;
+                state = prev;
+            }
+            1 => {
+                let prev = (code >> 2) & 3;
+                steps.push(AlignStep::Del);
+                ci -= 1;
+                state = prev;
+            }
+            _ => {
+                let prev = (code >> 4) & 3;
+                steps.push(AlignStep::Ins);
+                cj -= 1;
+                state = prev;
+            }
+        }
+    }
+    steps.reverse();
+
+    // Walk aligned steps and group adjacent non-match runs into atomic edits.
+    // Separate events whenever >= 2 consecutive Match bases intervene (or > 1 Match for indels).
+    let mut events: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut r_pos = prefix;
+    let mut a_pos = prefix;
+    let mut s_idx = 0usize;
+
+    while s_idx < steps.len() {
+        if steps[s_idx] == AlignStep::Match {
+            r_pos += 1;
+            a_pos += 1;
+            s_idx += 1;
+            continue;
+        }
+        let ev_r_start = r_pos;
+        let ev_a_start = a_pos;
+        let mut has_indel = false;
+        while s_idx < steps.len() {
+            match steps[s_idx] {
+                AlignStep::Mismatch => {
+                    r_pos += 1;
+                    a_pos += 1;
+                    s_idx += 1;
+                }
+                AlignStep::Del => {
+                    has_indel = true;
+                    r_pos += 1;
+                    s_idx += 1;
+                }
+                AlignStep::Ins => {
+                    has_indel = true;
+                    a_pos += 1;
+                    s_idx += 1;
+                }
+                AlignStep::Match => {
+                    // Merge a 1-bp match gap ONLY between nearby mismatches (creating a <= 4bp gapped MNV like BRAF),
+                    // NEVER merge across a match gap into/from an indel!
+                    if !has_indel
+                        && s_idx + 1 < steps.len()
+                        && steps[s_idx + 1] == AlignStep::Mismatch
+                        && (r_pos - ev_r_start) < 3
+                    {
+                        r_pos += 1;
+                        a_pos += 1;
+                        s_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        events.push(left_align_atomic_edit(
+            ref_hap,
+            ev_r_start,
+            r_pos,
+            &alt_hap[ev_a_start..a_pos],
+        ));
+    }
+
+    events
+}
+
+fn decompose_equal_len_span(
+    ref_hap: &[u8],
+    alt_hap: &[u8],
+    start_off: usize,
+    end_off: usize,
+) -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+    let mut events = Vec::new();
+    let mut i = start_off;
+    while i < end_off {
+        if ref_hap[i] == alt_hap[i] {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        let mut e = i + 1;
+        while e < end_off {
+            if ref_hap[e] != alt_hap[e] {
+                e += 1;
+            } else if e + 1 < end_off && ref_hap[e + 1] != alt_hap[e + 1] && (e - s) < 4 {
+                e += 2;
+            } else {
+                break;
+            }
+        }
+        events.push((s, ref_hap[s..e].to_vec(), alt_hap[s..e].to_vec()));
+        i = e;
+    }
+    events
+}
+
+/// Normalize & left-align a single atomic edit replacing `ref_hap[r_s..r_e]` with `alt_slice`.
+fn left_align_atomic_edit(
+    ref_hap: &[u8],
+    mut r_s: usize,
+    mut r_e: usize,
+    alt_slice: &[u8],
+) -> (usize, Vec<u8>, Vec<u8>) {
+    let mut alt_v = alt_slice.to_vec();
+    let mut ref_v = ref_hap[r_s..r_e].to_vec();
+
+    // Trim any shared suffix/prefix on the atomic slice
+    while !ref_v.is_empty() && !alt_v.is_empty() && ref_v.last() == alt_v.last() {
+        ref_v.pop();
+        alt_v.pop();
+        r_e -= 1;
+    }
+    let mut trim_p = 0usize;
+    while trim_p < ref_v.len() && trim_p < alt_v.len() && ref_v[trim_p] == alt_v[trim_p] {
+        trim_p += 1;
+    }
+    if trim_p > 0 {
+        ref_v.drain(..trim_p);
+        alt_v.drain(..trim_p);
+        r_s += trim_p;
+    }
+
+    // Left-align pure insertions or pure deletions (VCF parsimony)
+    if ref_v.is_empty() || alt_v.is_empty() {
+        while r_s > 0 {
+            let prev_r = ref_hap[r_s - 1];
+            if alt_v.is_empty() && !ref_v.is_empty() && prev_r == *ref_v.last().unwrap() {
+                r_s -= 1;
+                r_e -= 1;
+                ref_v.pop();
+                ref_v.insert(0, prev_r);
+            } else if ref_v.is_empty() && !alt_v.is_empty() && prev_r == *alt_v.last().unwrap() {
+                r_s -= 1;
+                r_e -= 1;
+                alt_v.pop();
+                alt_v.insert(0, prev_r);
+            } else {
+                break;
+            }
+        }
+        // Prepend 1-bp left anchor (or right anchor at pos 0)
+        if r_s > 0 {
+            let anchor = ref_hap[r_s - 1];
+            r_s -= 1;
+            ref_v.insert(0, anchor);
+            alt_v.insert(0, anchor);
+        } else if r_e < ref_hap.len() {
+            let anchor = ref_hap[r_e];
+            ref_v.push(anchor);
+            alt_v.push(anchor);
+        }
+    }
+
+    (r_s, ref_v, alt_v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_diff_haplotypes_left_align_and_mnv() {
+        let r = b"ACGTAAAAACGT";
+        let a = b"ACGTAAAACGT";
+        let d = diff_haplotypes_minimal(r, a);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].0, 3);
+        assert_eq!(d[0].1, b"TA");
+        assert_eq!(d[0].2, b"T");
+
+        let r2 = b"ACGTGTGACG";
+        let a2 = b"ACGTAAGACG";
+        let d2 = diff_haplotypes_minimal(r2, a2);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].0, 4);
+        assert_eq!(d2[0].1, b"GT");
+        assert_eq!(d2[0].2, b"AA");
+    }
+
+    #[test]
+    fn test_diff_haplotypes_decomposes_phased_snp_plus_indel_and_opposite_indels() {
+        // Phased SNP at pos 5 + 6-bp deletion at pos 30 -> MUST decompose into 2 atomic events, NOT a 31-bp delins!
+        let r = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let mut a = r.to_vec();
+        a[5] = b'T'; // SNP at 5 (C->T)
+        a.drain(30..36); // 6-bp deletion
+        let d = diff_haplotypes_minimal(r, &a);
+        assert_eq!(d.len(), 2, "expected 2 independent atomic events, got {d:?}");
+        assert_eq!(d[0].0, 5);
+        assert_eq!(d[0].1, b"C");
+        assert_eq!(d[0].2, b"T");
+        assert_eq!(d[1].1.len() - d[1].2.len(), 6);
+
+        // Equal & opposite indels (+3 ins at pos 10, -3 del at pos 35) -> same total length!
+        // Must decompose into 2 indels, NOT a 25-bp fake MNV!
+        let mut a2 = r.to_vec();
+        a2.drain(35..38);
+        a2.splice(10..10, *b"GGG");
+        assert_eq!(r.len(), a2.len());
+        let d2 = diff_haplotypes_minimal(r, &a2);
+        assert_eq!(d2.len(), 2, "expected 2 indels for +3/-3 equal-length hap, got {d2:?}");
+        assert!(d2[0].2.len() == d2[0].1.len() + 3);
+        assert!(d2[1].1.len() == d2[1].2.len() + 3);
+    }
+
+    #[test]
+    fn test_pair_hmm_prefers_true_indel_haplotype() {
+        let ref_h = b"ACGTTGCAATCGATCGTAGCATCGATCGATCGATCGTAGCTAGCTAGCATCGATCGTACG";
+        let mut alt_h = Vec::new();
+        alt_h.extend_from_slice(&ref_h[..25]);
+        alt_h.extend_from_slice(&ref_h[34..]);
+        let qual = vec![35u8; alt_h.len()];
+        let ll_ref = pair_hmm_log_lik(&alt_h, &qual, ref_h, 0);
+        let ll_alt = pair_hmm_log_lik(&alt_h, &qual, &alt_h, 0);
+        assert!(ll_alt > ll_ref + 5.0);
+    }
+
+    #[test]
+    fn test_compact_read_meta_preserves_n_bases() {
+        let mut buf = ActiveTileBuffer::default();
+        let seq = b"ACGTNNGTCA";
+        let qual = b"IIIIIIIIIJ";
+        buf.push_read(7, 0, 100, seq, qual, 60, false, true, true, true, 0, 0);
+        let (u_seq, u_qual) = buf.reads[0].unpack_seq_qual(&buf.arena);
+        assert_eq!(u_seq, seq);
+        assert_eq!(u_qual[4], 2);
+        assert_eq!(u_qual[5], 2);
+        assert!(u_qual[0] >= 30);
+    }
+
+    #[test]
+    fn test_active_region_cold_tile_eviction_preserves_hot_tiles_deterministically() {
+        let mut col = ActiveRegionCollector::default();
+        let seq = vec![b'A'; 100];
+        let qual = vec![b'I'; 100];
+        let mk_aln = |tid: u32, indels: u16| ReadAlignment {
+            target_id: tid,
+            chrom_id: 0,
+            local_start: 10,
+            genomic_start: 1000,
+            ref_len: 100,
+            is_rc: false,
+            score: 180,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq: 60,
+            mismatches: 0,
+            indels,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(50), CigarOp::Del(2), CigarOp::Match(50)],
+        };
+
+        // 1. Hot tile on target 0 (4 event reads + 2 supporting REF reads)
+        for fid in 1..=4u32 {
+            col.record_event_read(fid, 500, &mk_aln(0, 1), &seq, &qual, true, true, None);
+        }
+        col.record_supporting_ref_read(5, &mk_aln(0, 0), &seq, &qual, true, true);
+        assert_eq!(col.tiles[&(0, 0)].event_reads, 4);
+        assert_eq!(col.tiles[&(0, 0)].ref_reads_stored, 1);
+
+        // 2. Cold singleton tiles on targets 1..=20 (1 event read each; REF reads must NOT buffer!)
+        for tid in 1..=20u32 {
+            col.record_event_read(100 + tid, 500, &mk_aln(tid, 1), &seq, &qual, true, true, None);
+            col.record_supporting_ref_read(200 + tid, &mk_aln(tid, 0), &seq, &qual, true, true);
+            assert_eq!(col.tiles[&(tid, 0)].ref_reads_stored, 0);
+        }
+
+        let bytes_before = col.total_arena_bytes;
+        assert!(bytes_before > 0);
+        // Trigger cold-tile eviction at a tight test ceiling
+        col.maybe_evict_cold_tiles(bytes_before);
+
+        // Cold singleton payloads must be evicted (counters kept), while hot tile 0 stays intact!
+        assert!(col.total_arena_bytes < bytes_before);
+        assert_eq!(col.tiles[&(0, 0)].reads.len(), 5);
+        assert!(!col.tiles[&(0, 0)].arena.is_empty());
+        for tid in 1..=20u32 {
+            assert!(col.tiles[&(tid, 0)].reads.is_empty());
+            assert_eq!(col.tiles[&(tid, 0)].event_reads, 1);
+            assert!(!col.tiles[&(tid, 0)].cigar_hints.is_empty());
+        }
+    }
+}

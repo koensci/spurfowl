@@ -1,0 +1,353 @@
+//! End-to-end CLI binary integration test exercising all 6 `spurfowl` subcommands:
+//! `index`, `build-db`, `inspect-db`, `profile` (paired `-1/-2`, `--emit-profile`, and
+//! `--interleaved -` stdin piping), `somatic`/`compare` (both raw FASTQs and `.sprof` checkpoints),
+//! and `cohort-qc` (mixed FASTQ + `.sprof` manifest + `-t 1` vs `-t 8` bitwise determinism).
+
+use flate2::read::MultiGzDecoder;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::process::{Command, Stdio};
+use tempfile::tempdir;
+use spurfowl_core::seq::revcomp;
+use spurfowl_core::sim::{
+    apply_deletion, apply_mnv, apply_snv, emit_uniform_pe_reads, Rng64,
+};
+
+fn spurfowl_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_spurfowl")
+}
+
+fn read_gz_to_string(path: &std::path::Path) -> String {
+    let f = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let mut gz = MultiGzDecoder::new(f);
+    let mut s = String::new();
+    gz.read_to_string(&mut s).unwrap();
+    s
+}
+
+#[test]
+fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
+    let dir = tempdir().unwrap();
+
+    // 1. Create synthetic reference FASTA, capture BED, GTF, and annotation inputs
+    let mut chr1 = Rng64::new(42_001).random_dna(10_000);
+    // Inject a 10-codon coding gene at 1501..1530 (ATG ... TAA) on + strand
+    chr1[1500..1530].copy_from_slice(b"ATGGCTGAACAGGTAAAGCCGTTTGGTTAA");
+    let chr2 = Rng64::new(42_002).random_dna(8_000);
+
+    let fa_path = dir.path().join("ref.fa");
+    {
+        let mut w = BufWriter::new(File::create(&fa_path).unwrap());
+        writeln!(w, ">chr1\n{}", std::str::from_utf8(&chr1).unwrap()).unwrap();
+        writeln!(w, ">chr2\n{}", std::str::from_utf8(&chr2).unwrap()).unwrap();
+        w.flush().unwrap();
+    }
+    let bed_path = dir.path().join("targets.bed");
+    {
+        let mut w = BufWriter::new(File::create(&bed_path).unwrap());
+        writeln!(w, "chr1\t1400\t1900\tGENE1").unwrap();
+        writeln!(w, "chr1\t4000\t4600\tGENE2").unwrap();
+        writeln!(w, "chr2\t1500\t2100\tGENE3").unwrap();
+        w.flush().unwrap();
+    }
+    let gtf_path = dir.path().join("genes.gtf");
+    {
+        let mut w = BufWriter::new(File::create(&gtf_path).unwrap());
+        writeln!(w, "chr1\tTEST\texon\t1501\t1530\t.\t+\t.\tgene_id \"G1\"; gene_name \"GENE1\"; transcript_id \"ENST1\"; tag \"MANE_Select\";").unwrap();
+        writeln!(w, "chr1\tTEST\tCDS\t1501\t1527\t.\t+\t0\tgene_id \"G1\"; gene_name \"GENE1\"; transcript_id \"ENST1\";").unwrap();
+        writeln!(w, "chr1\tTEST\tstop_codon\t1528\t1530\t.\t+\t0\tgene_id \"G1\"; gene_name \"GENE1\"; transcript_id \"ENST1\";").unwrap();
+        w.flush().unwrap();
+    }
+
+    // 2. `spurfowl index` (also tests automatic parent dir creation!)
+    let sidx_path = dir.path().join("idx_dir/panel.sidx");
+    let st = Command::new(spurfowl_bin())
+        .args([
+            "index",
+            "--fasta",
+            fa_path.to_str().unwrap(),
+            "--bed",
+            bed_path.to_str().unwrap(),
+            "-k",
+            "17",
+            "-o",
+            sidx_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "spurfowl index failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(sidx_path.exists());
+
+    // 3. `spurfowl build-db` + `spurfowl inspect-db`
+    let gnomad_path = dir.path().join("gnomad.tsv");
+    {
+        let mut w = BufWriter::new(File::create(&gnomad_path).unwrap());
+        writeln!(w, "chrom\tpos\tref\talt\taf_popmax").unwrap();
+        for off in (0..240u32).step_by(12) {
+            let p = 1520 + off;
+            let rb = chr1[(p - 1) as usize] as char;
+            let ab = if rb == 'A' { 'G' } else { 'A' };
+            writeln!(w, "chr1\t{p}\t{rb}\t{ab}\t0.40").unwrap();
+        }
+        w.flush().unwrap();
+    }
+    let sann_path = dir.path().join("db_dir/panel.sann");
+    let st = Command::new(spurfowl_bin())
+        .args([
+            "build-db",
+            "-x",
+            sidx_path.to_str().unwrap(),
+            "--gnomad",
+            gnomad_path.to_str().unwrap(),
+            "-o",
+            sann_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "spurfowl build-db failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let st = Command::new(spurfowl_bin())
+        .args([
+            "inspect-db",
+            "-d",
+            sann_path.to_str().unwrap(),
+            "-x",
+            sidx_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "inspect-db failed");
+    let inspect_stdout = String::from_utf8_lossy(&st.stdout);
+    assert!(inspect_stdout.contains("CRC32 OK"));
+    assert!(inspect_stdout.contains("mismatches=0"));
+
+    // 4. Synthesize Normal & Tumor paired FASTQs:
+    //    - Germline het SNV at chr1:1650 (0-based 1649, in BOTH normal and tumor)
+    //    - Somatic missense MNV at chr1:1513..1514 (0-based 1512, GT->AA inside GENE1 CDS!)
+    //    - Somatic 6-bp deletion at chr1:4250 (0-based 4249)
+    let germ_alt = if chr1[1649] == b'A' { b'G' } else { b'A' };
+    let norm_chr1 = apply_snv(&chr1, 1649, germ_alt);
+
+    let tum_chr1_mnv = apply_mnv(&norm_chr1, 1512, b"AA");
+    let tum_chr1 = apply_deletion(&tum_chr1_mnv, 4249, 6);
+
+    let n_r1 = dir.path().join("norm_r1.fq");
+    let n_r2 = dir.path().join("norm_r2.fq");
+    let t_r1 = dir.path().join("tum_r1.fq");
+    let t_r2 = dir.path().join("tum_r2.fq");
+    {
+        let mut nw1 = BufWriter::new(File::create(&n_r1).unwrap());
+        let mut nw2 = BufWriter::new(File::create(&n_r2).unwrap());
+        emit_uniform_pe_reads(&mut nw1, &mut nw2, "NR1", &chr1, 1380, 1800, 25, 100, 170, None);
+        emit_uniform_pe_reads(&mut nw1, &mut nw2, "NA1", &norm_chr1, 1385, 1805, 25, 100, 170, None);
+        emit_uniform_pe_reads(&mut nw1, &mut nw2, "NR2", &chr1, 4050, 4450, 40, 100, 170, None);
+        emit_uniform_pe_reads(&mut nw1, &mut nw2, "NC2", &chr2, 1550, 1950, 40, 100, 170, None);
+        nw1.flush().unwrap();
+        nw2.flush().unwrap();
+
+        let mut tw1 = BufWriter::new(File::create(&t_r1).unwrap());
+        let mut tw2 = BufWriter::new(File::create(&t_r2).unwrap());
+        emit_uniform_pe_reads(&mut tw1, &mut tw2, "TR1", &chr1, 1380, 1800, 25, 100, 170, None);
+        emit_uniform_pe_reads(&mut tw1, &mut tw2, "TA1", &tum_chr1, 1385, 1805, 25, 100, 170, None);
+        emit_uniform_pe_reads(&mut tw1, &mut tw2, "TR2", &chr1, 4050, 4450, 25, 100, 170, None);
+        emit_uniform_pe_reads(&mut tw1, &mut tw2, "TA2", &tum_chr1, 4055, 4455, 25, 100, 170, None);
+        emit_uniform_pe_reads(&mut tw1, &mut tw2, "TC2", &chr2, 1550, 1950, 40, 100, 170, None);
+        tw1.flush().unwrap();
+        tw2.flush().unwrap();
+    }
+
+    // 5. `spurfowl profile` at -t 1 AND -t 8 with `--emit-profile` -> verify ALL outputs & bitwise parity!
+    let t_out_t1 = dir.path().join("prof_t1/TUM");
+    let t_out_t8 = dir.path().join("prof_t8/TUM");
+    let tum_sprof = dir.path().join("checkpoints/tum.sprof");
+    let norm_sprof = dir.path().join("checkpoints/norm.sprof");
+
+    let st1 = Command::new(spurfowl_bin())
+        .args([
+            "-t", "1", "profile",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", sann_path.to_str().unwrap(),
+            "--gtf", gtf_path.to_str().unwrap(),
+            "--mode", "germline",
+            "-1", t_r1.to_str().unwrap(),
+            "-2", t_r2.to_str().unwrap(),
+            "--emit-profile", tum_sprof.to_str().unwrap(),
+            "-o", t_out_t1.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st1.status.success(), "profile -t 1 failed: {}", String::from_utf8_lossy(&st1.stderr));
+
+    let st8 = Command::new(spurfowl_bin())
+        .args([
+            "-t", "8", "profile",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", sann_path.to_str().unwrap(),
+            "--gtf", gtf_path.to_str().unwrap(),
+            "--mode", "germline",
+            "-1", t_r1.to_str().unwrap(),
+            "-2", t_r2.to_str().unwrap(),
+            "-o", t_out_t8.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st8.status.success(), "profile -t 8 failed: {}", String::from_utf8_lossy(&st8.stderr));
+
+    // Check every expected output file exists and `-t 1 == -t 8` bitwise!
+    for suf in [
+        ".variants.vcf.gz",
+        ".variants.tsv.gz",
+        ".cnv.tsv.gz",
+        ".cnv.segments.tsv",
+        ".cnv.focal.tsv",
+        ".msi.tsv",
+        ".tmb.tsv",
+        ".qc.tsv",
+    ] {
+        let p1 = dir.path().join(format!("prof_t1/TUM{suf}"));
+        let p8 = dir.path().join(format!("prof_t8/TUM{suf}"));
+        assert!(p1.exists(), "missing output {suf}");
+        if suf.ends_with(".gz") {
+            assert_eq!(read_gz_to_string(&p1), read_gz_to_string(&p8), "determinism mismatch on {suf}");
+        } else {
+            assert_eq!(std::fs::read_to_string(&p1).unwrap(), std::fs::read_to_string(&p8).unwrap(), "determinism mismatch on {suf}");
+        }
+    }
+
+    // Emit normal checkpoint with --keep-singletons!
+    let st_n = Command::new(spurfowl_bin())
+        .args([
+            "-t", "4", "profile",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", sann_path.to_str().unwrap(),
+            "--keep-singletons",
+            "-1", n_r1.to_str().unwrap(),
+            "-2", n_r2.to_str().unwrap(),
+            "--emit-profile", norm_sprof.to_str().unwrap(),
+            "-o", dir.path().join("prof_norm/NORM").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_n.status.success(), "normal profile failed: {}", String::from_utf8_lossy(&st_n.stderr));
+
+    // 6. Test `--interleaved -` stdin piping (0 temp FASTQ on disk!)
+    let mut interleaved_buf = Vec::new();
+    for i in 0..30usize {
+        let pos = 1420 + i * 8;
+        let s1 = &chr1[pos..pos + 100];
+        let s2 = revcomp(&chr1[pos + 70..pos + 170]);
+        let q = "I".repeat(100);
+        writeln!(interleaved_buf, "@INT_{i}/1\n{}\n+\n{q}", std::str::from_utf8(s1).unwrap()).unwrap();
+        writeln!(interleaved_buf, "@INT_{i}/2\n{}\n+\n{q}", std::str::from_utf8(&s2).unwrap()).unwrap();
+    }
+    let stdin_out = dir.path().join("stdin_run/PIPE");
+    let mut child = Command::new(spurfowl_bin())
+        .args([
+            "-t", "2", "profile",
+            "-x", sidx_path.to_str().unwrap(),
+            "-1", "-",
+            "--interleaved",
+            "-o", stdin_out.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&interleaved_buf).unwrap();
+    let out_pipe = child.wait_with_output().unwrap();
+    assert!(
+        out_pipe.status.success(),
+        "--interleaved - stdin failed: {}",
+        String::from_utf8_lossy(&out_pipe.stderr)
+    );
+    let pipe_qc = std::fs::read_to_string(dir.path().join("stdin_run/PIPE.qc.tsv")).unwrap();
+    assert!(pipe_qc.contains("\t30\t100.00\t"), "Expected 30 mapped stdin fragments in QC: {pipe_qc}");
+
+    // 7. `spurfowl somatic` from raw FASTQs vs `spurfowl compare` from `.sprof` checkpoints -> exact parity!
+    let som_fq = dir.path().join("som_fq/PAIR");
+    let som_tp = dir.path().join("som_tp/PAIR");
+    let st_sfq = Command::new(spurfowl_bin())
+        .args([
+            "-t", "4", "somatic",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", sann_path.to_str().unwrap(),
+            "--gtf", gtf_path.to_str().unwrap(),
+            "--tumor-r1", t_r1.to_str().unwrap(),
+            "--tumor-r2", t_r2.to_str().unwrap(),
+            "--normal-r1", n_r1.to_str().unwrap(),
+            "--normal-r2", n_r2.to_str().unwrap(),
+            "-o", som_fq.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_sfq.status.success(), "somatic FASTQ failed: {}", String::from_utf8_lossy(&st_sfq.stderr));
+
+    let st_stp = Command::new(spurfowl_bin())
+        .args([
+            "-t", "4", "compare",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", sann_path.to_str().unwrap(),
+            "--gtf", gtf_path.to_str().unwrap(),
+            "--tumor-profile", tum_sprof.to_str().unwrap(),
+            "--normal-profile", norm_sprof.to_str().unwrap(),
+            "-o", som_tp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_stp.status.success(), "compare .sprof failed: {}", String::from_utf8_lossy(&st_stp.stderr));
+
+    let vcf_fq = read_gz_to_string(&dir.path().join("som_fq/PAIR.somatic.vcf.gz"));
+    let vcf_tp = read_gz_to_string(&dir.path().join("som_tp/PAIR.somatic.vcf.gz"));
+    assert_eq!(vcf_fq, vcf_tp, "FASTQ somatic VCF and .sprof compare VCF must be identical!");
+    assert!(
+        vcf_fq.lines().any(|l| l.starts_with("chr1\t1513\t") && l.contains("SCLASS=Somatic") && l.contains("GENE=GENE1") && l.contains("HGVSP=p.V5K")),
+        "Expected somatic MNV at chr1:1513 annotated as GENE1 p.V5K:\n{vcf_fq}"
+    );
+    assert!(
+        vcf_fq.lines().any(|l| l.starts_with("chr1\t42") && l.contains("SCLASS=Somatic")),
+        "Expected somatic 6-bp deletion near chr1:4250:\n{vcf_fq}"
+    );
+    assert!(
+        vcf_fq.lines().any(|l| l.starts_with("chr1\t1650\t") && l.contains("SCLASS=Germline")),
+        "Expected germline SNV at chr1:1650 vetoed as Germline:\n{vcf_fq}"
+    );
+    assert!(dir.path().join("som_tp/PAIR.somatic.tmb.tsv").exists());
+    assert!(dir.path().join("som_tp/PAIR.somatic.cnv.tsv.gz").exists());
+
+    // 8. `spurfowl cohort-qc` with capitalized `Sample` header, sample named `sample1` (regression guard!), and mixed FASTQ + .sprof!
+    let manifest_path = dir.path().join("cohort.tsv");
+    {
+        let mut w = BufWriter::new(File::create(&manifest_path).unwrap());
+        writeln!(w, "Sample\tR1\tR2").unwrap();
+        writeln!(w, "sample1\t{}\t{}", t_r1.display(), t_r2.display()).unwrap();
+        writeln!(w, "sample2_sprof\t{}\t.", norm_sprof.display()).unwrap();
+        w.flush().unwrap();
+    }
+    let coh_dir = dir.path().join("cohort_out");
+    let st_coh = Command::new(spurfowl_bin())
+        .args([
+            "-t", "4", "cohort-qc",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", sann_path.to_str().unwrap(),
+            "-s", manifest_path.to_str().unwrap(),
+            "-o", coh_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_coh.status.success(), "cohort-qc failed: {}", String::from_utf8_lossy(&st_coh.stderr));
+    let coh_sum = std::fs::read_to_string(coh_dir.join("cohort_summary.tsv")).unwrap();
+    assert!(coh_sum.contains("sample1\t"), "sample1 must NOT be skipped by manifest parser!");
+    assert!(coh_sum.contains("sample2_sprof\t"));
+    let kin = std::fs::read_to_string(coh_dir.join("cohort_pairwise_kinship.tsv")).unwrap();
+    assert!(kin.contains("Same_Donor_Confirmed"), "Tumor & Normal in cohort must match kinship: {kin}");
+    assert!(coh_dir.join("cohort_cnv_pon.tsv").exists());
+}

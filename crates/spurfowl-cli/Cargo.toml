@@ -1,0 +1,27 @@
+[package]
+name = "spurfowl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics", "command-line-utilities"]
+readme = "../../README.md"
+exclude = [".DS_Store"]
+description = "Single-pass, zero-BAM genomic profiling directly from WES and targeted DNA panel FASTQs: germline/somatic SNVs, indels, ITDs, allele-specific CNV/cnLOH, MSI, TMB, and sample QC"
+
+[[bin]]
+name = "spurfowl"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+spurfowl-core = { version = "0.1.0", path = "../spurfowl-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

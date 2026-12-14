@@ -1,0 +1,29 @@
+[package]
+name = "spurfowl-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics"]
+readme = "../../README.md"
+exclude = [".DS_Store"]
+description = "Core pure-Rust, single-pass, zero-BAM Whole Exome Sequencing (WES) and targeted DNA panel variant calling, local haplotype assembly, CNV/cnLOH, MSI, TMB, and QC engine for Spurfowl"
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+statrs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
