@@ -1,4 +1,4 @@
-# Spurfowl (`spurfowl`)
+# Spurfowl
 
 <img src="docs/figures/spurfowl_logo.png" align="right" width="165" alt="Spurfowl logo" />
 
