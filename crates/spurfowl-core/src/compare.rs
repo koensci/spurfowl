@@ -310,17 +310,30 @@ pub fn run_paired_somatic(
         // tumor VAF < 0.35) strongly indicates a recurrent mapping/STR artifact rather than TiN.
         let normal_indel_veto = !is_hotspot && is_indel_like && normal_alt >= 1 && vc.vaf < 0.35;
         // On deep (>=100x) patterned-flowcell WES (e.g., NovaSeq), 0.5-1.5% index hopping / TiN
-        // bleeds 2-3 reads of high-VAF somatic SNVs (e.g. BRAF V600E at 207/321) into the normal.
-        // Allow up to 3 normal reads when normal VAF <= 1.5% and Tumor/Normal enrichment >= 15x.
-        let tin_index_hop = !is_indel_like
-            && normal_dp_eff >= 100
-            && normal_alt <= 3
-            && normal_vaf <= 0.015
-            && vc.alt_cnt >= 20
-            && vc.vaf >= 0.25
-            && vc.vaf >= 15.0 * normal_vaf
-            && tlod >= 20.0
-            && nlod >= cfg.min_nlod;
+        // bleeds 1-3 reads of high-VAF somatic SNVs (e.g. BRAF V600E) or clonal LOH/hom indels
+        // (e.g. GRIK4 / CDKN2A) into the matched normal. Allow up to 3 normal reads when normal
+        // VAF <= 1.5% and tumor/normal enrichment is overwhelming (15x for SNVs, 25x + VAF>=0.50
+        // + TLOD>=30 + Fisher p<=1e-6 for clonal indels).
+        let tin_index_hop = if !is_indel_like {
+            normal_dp_eff >= 100
+                && normal_alt <= 3
+                && normal_vaf <= 0.015
+                && vc.alt_cnt >= 20
+                && vc.vaf >= 0.25
+                && vc.vaf >= 15.0 * normal_vaf
+                && tlod >= 20.0
+                && nlod >= cfg.min_nlod
+        } else {
+            normal_dp_eff >= 100
+                && normal_alt <= 3
+                && normal_vaf <= 0.015
+                && vc.alt_cnt >= 30
+                && vc.vaf >= 0.50
+                && vc.vaf >= 25.0 * normal_vaf
+                && tlod >= 30.0
+                && nlod >= cfg.min_nlod
+                && fisher_p <= 1e-6
+        };
         let max_n_alt_eff = if tin_index_hop {
             cfg.max_normal_alt.max(3)
         } else {
@@ -383,10 +396,7 @@ pub fn run_paired_somatic(
         ann,
         binding,
         None,
-        &VariantCallConfig {
-            mode: CallingMode::Germline,
-            ..VariantCallConfig::default()
-        },
+        &VariantCallConfig::for_mode(CallingMode::Germline),
     );
     let normal_qc = compute_capture_qc(idx, normal, &normal_calls_for_qc);
     let tumor_contam = estimate_contamination(tumor, ann, binding);
@@ -540,6 +550,9 @@ fn compute_acquired_loh(
             het_obs.push((cid, pos, t_af.max(1.0 - t_af)));
         }
     }
+
+    // Sort het_obs by (chrom_id, pos) so float summation order is 100% invariant between live & .sprof!
+    het_obs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut rows = Vec::new();
     if !segments.is_empty() {
@@ -860,5 +873,61 @@ mod tests {
             run_paired_somatic(&idx, "T", &tum, "N", &nrm_shallow, None, None, None, &cfg);
         let call_shallow = res_shallow.variants.iter().find(|v| v.base.pos == pos).unwrap();
         assert_eq!(call_shallow.somatic_class, SomaticClass::NormalArtifact);
+
+        // 3. Clonal high-VAF somatic indel (190/195 = 97.4%) vs 245x normal with 3 index-hopped reads
+        //    (1.22% VAF) -> rescued as Somatic; low-VAF (20/195 = 10.3%) indel with 3 normal reads -> rejected!
+        let make_indel_profile = |dp: u32, alt: u32| {
+            let mut p = make_minimal_profile(&idx, dp, pos, alt_b, 0);
+            if alt > 0 {
+                p.assembled_variants.push(crate::active_region::AssembledVariant {
+                    chrom_id: 0,
+                    target_id: 0,
+                    pos: 499,
+                    ref_allele: b"GT".to_vec(),
+                    alt_allele: b"G".to_vec(),
+                    alt_count: alt,
+                    ref_count_local: dp.saturating_sub(alt),
+                    alt_fwd: alt / 2,
+                    alt_rev: alt - alt / 2,
+                    alt_f1r2: alt / 2,
+                    alt_f2r1: alt - alt / 2,
+                    bq_sum: (alt as u64) * 35,
+                    mapq_sum: (alt as u64) * 58,
+                    haplotype_lod: (alt as f64) * 4.0,
+                    is_itd: false,
+                });
+            }
+            p
+        };
+        let tum_clonal_del = make_indel_profile(195, 190);
+        let nrm_hop_del = make_indel_profile(245, 3);
+        let res_del_clonal = run_paired_somatic(
+            &idx,
+            "T",
+            &tum_clonal_del,
+            "N",
+            &nrm_hop_del,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        let del_clonal = res_del_clonal.variants.iter().find(|v| v.base.var_type == "DEL").unwrap();
+        assert_eq!(del_clonal.somatic_class, SomaticClass::Somatic);
+
+        let tum_lowvaf_del = make_indel_profile(195, 20);
+        let res_del_low = run_paired_somatic(
+            &idx,
+            "T",
+            &tum_lowvaf_del,
+            "N",
+            &nrm_hop_del,
+            None,
+            None,
+            None,
+            &cfg,
+        );
+        let del_low = res_del_low.variants.iter().find(|v| v.base.var_type == "DEL").unwrap();
+        assert_eq!(del_low.somatic_class, SomaticClass::NormalArtifact);
     }
 }

@@ -1,13 +1,14 @@
-//! `.sidx` v2 index builder with streaming chrom-by-chrom FASTA processing (no 3.1 GB full-genome
+//! `.sidx` v3 index builder with streaming chrom-by-chrom FASTA processing (no 3.1 GB full-genome
 //! RAM buffer!), exact 1-bit `TargetCoreBitmap` + per-exon `CoreIntervals`, 2-pass counting scatter
-//! minimizer tables with inline 1-hit slots, and Alu/LINE-safe whole-genome competitive decoy extraction.
+//! cache-compact SoA minimizer tables (`u32` offsets + `u32` keys + 8-byte `MinSlot`), and
+//! Alu/LINE-safe whole-genome competitive decoy extraction.
 
 use crate::error::{Result, SpurfowlError};
 use crate::index::format::{
-    write_sidx, ChromRecord, CoreIntervalRecord, DecoyRecord, IndexBuffers, IndexHeader,
-    MinBucketEntry, MsiLocusRecord, PackedSeedHit, StrRef, TargetRecord, DECOY_TILE_BP,
-    FLAG_HAS_DECOYS, FLAG_HAS_DECOY_BITMAP, FLAG_HAS_MSI_LOCI, FLAG_HAS_SECTION_CRC32,
-    SIDX_MAGIC, SIDX_VERSION, SLOT_HAS_DECOY_BIT,
+    write_sidx, AmbigRunRecord, ChromRecord, CoreIntervalRecord, DecoyRecord, IndexBuffers,
+    IndexHeader, MinSlot, MsiLocusRecord, PackedSeedHit, StrRef, TargetRecord,
+    DECOY_TILE_BP, FLAG_HAS_AMBIG_RUNS, FLAG_HAS_DECOYS, FLAG_HAS_DECOY_BITMAP, FLAG_HAS_MSI_LOCI,
+    FLAG_HAS_SECTION_CRC32, SIDX_MAGIC, SIDX_VERSION,
 };
 use crate::seq::{
     canonical_chrom, find_microsatellites_in_seq, for_each_minimizer, is_ambiguous,
@@ -96,11 +97,11 @@ pub struct IndexBuildStats {
 }
 
 fn open_maybe_gz(path: &Path) -> Result<Box<dyn BufRead>> {
-    let mut f = File::open(path)?;
+    let mut f = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
     let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
+    let n = f.read(&mut magic).map_err(|e| SpurfowlError::io_path(path, e))?;
     let is_gz = n >= 2 && magic == [0x1f, 0x8b];
-    let f2 = File::open(path)?;
+    let f2 = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
     if is_gz {
         Ok(Box::new(BufReader::with_capacity(
             512 * 1024,
@@ -358,6 +359,13 @@ where
     if cfg.minimizer_w == 0 {
         return Err(SpurfowlError::Config("minimizer_w must be >= 1".into()));
     }
+    if cfg.target_pad_bp > u16::MAX as u32 {
+        return Err(SpurfowlError::Config(format!(
+            "target_pad_bp ({}) exceeds maximum supported ({})",
+            cfg.target_pad_bp,
+            u16::MAX
+        )));
+    }
     let hash_bits: u32 = ((2 * cfg.minimizer_k) as u32).clamp(32, 48);
     let k = cfg.minimizer_k;
     let w = cfg.minimizer_w;
@@ -375,6 +383,7 @@ where
     let mut chrom_records: Vec<ChromRecord> = Vec::new();
     let mut chrom_name_to_id: FxHashMap<String, u32> = FxHashMap::default();
     let mut target_records: Vec<TargetRecord> = Vec::new();
+    let mut target_ambig_runs: Vec<AmbigRunRecord> = Vec::new();
     let mut core_intervals: Vec<CoreIntervalRecord> = Vec::new();
     let mut target_seq_2bit: Vec<u8> = Vec::new();
     let mut target_core_bitmap: Vec<u8> = Vec::new();
@@ -383,6 +392,7 @@ where
     let mut target_raw_pairs: Vec<(u64, PackedSeedHit)> = Vec::new();
     let mut total_padded_bp: u64 = 0;
     let mut total_core_bp: u64 = 0;
+    let mut dropped_oob_intervals: usize = 0;
 
     // Pass 1: Stream chrom-by-chrom to build merged padded targets, exact core bitmap, core intervals,
     // MSI loci, and target minimizer postings.
@@ -395,9 +405,23 @@ where
 
         if let Some(mut raw) = raw_by_chrom.remove(cname) {
             if clen > 0 && !raw.is_empty() {
+                let before_len = raw.len();
+                raw.retain(|&(s, e, _)| s <= clen && e >= 1);
+                dropped_oob_intervals += before_len - raw.len();
                 for (s, e, _) in &mut raw {
-                    *s = (*s).max(1).min(clen);
+                    *s = (*s).max(1);
                     *e = (*e).max(*s).min(clen);
+                }
+                if raw.is_empty() {
+                    chrom_records.push(ChromRecord {
+                        name: pool.intern(cname),
+                        length: clen,
+                        first_target,
+                        num_targets: 0,
+                        _pad: 0,
+                    });
+                    masked_per_chrom.push(chrom_masked);
+                    return Ok(());
                 }
                 raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
 
@@ -442,22 +466,64 @@ where
 
                 let start_tid = target_records.len();
                 for grp in groups {
+                    if target_records.len() >= (1usize << 24) {
+                        return Err(SpurfowlError::Config(
+                            "merged target count exceeds 24-bit PackedSeedHit limit (16,777,216)".into(),
+                        ));
+                    }
                     let tid = target_records.len() as u32;
                     chrom_masked.push((grp.padded_start, grp.padded_end));
                     let slice = &cseq[(grp.padded_start - 1) as usize..grp.padded_end as usize];
                     let seq_len = slice.len() as u32;
+                    if seq_len >= (1u32 << 30) {
+                        return Err(SpurfowlError::Config(
+                            "target length exceeds 30-bit PackedSeedHit offset limit".into(),
+                        ));
+                    }
                     let mut gc_cnt = 0u32;
                     let mut acgt_cnt = 0u32;
                     let mut has_ambig = false;
-                    for &b in slice {
+                    let mut run_start: Option<u32> = None;
+                    for (bi, &b) in slice.iter().enumerate() {
                         match ASCII_NORM[b as usize] {
                             b'G' | b'C' => {
                                 gc_cnt += 1;
                                 acgt_cnt += 1;
+                                if let Some(rs) = run_start.take() {
+                                    target_ambig_runs.push(AmbigRunRecord {
+                                        target_id: tid,
+                                        local_start: rs,
+                                        len: (bi as u32) - rs,
+                                        _pad: 0,
+                                    });
+                                }
                             }
-                            b'A' | b'T' => acgt_cnt += 1,
-                            _ => has_ambig = true,
+                            b'A' | b'T' => {
+                                acgt_cnt += 1;
+                                if let Some(rs) = run_start.take() {
+                                    target_ambig_runs.push(AmbigRunRecord {
+                                        target_id: tid,
+                                        local_start: rs,
+                                        len: (bi as u32) - rs,
+                                        _pad: 0,
+                                    });
+                                }
+                            }
+                            _ => {
+                                has_ambig = true;
+                                if run_start.is_none() {
+                                    run_start = Some(bi as u32);
+                                }
+                            }
                         }
+                    }
+                    if let Some(rs) = run_start {
+                        target_ambig_runs.push(AmbigRunRecord {
+                            target_id: tid,
+                            local_start: rs,
+                            len: seq_len - rs,
+                            _pad: 0,
+                        });
                     }
                     let gc_x1000 = if acgt_cnt > 0 {
                         ((gc_cnt as u64 * 1000) / acgt_cnt as u64).min(1000) as u16
@@ -577,6 +643,23 @@ where
         Ok(())
     })?;
 
+    if !raw_by_chrom.is_empty() {
+        let mut missing: Vec<(&String, usize)> =
+            raw_by_chrom.iter().map(|(k, v)| (k, v.len())).collect();
+        missing.sort_by(|a, b| a.0.cmp(b.0));
+        let total_missing_iv: usize = missing.iter().map(|&(_, n)| n).sum();
+        let preview: Vec<&str> = missing.iter().take(5).map(|&(k, _)| k.as_str()).collect();
+        eprintln!(
+            "[spurfowl index] WARNING: dropped {total_missing_iv} target interval(s) across {} chromosome(s) absent from FASTA (e.g. {})",
+            missing.len(),
+            preview.join(", ")
+        );
+    }
+    if dropped_oob_intervals > 0 {
+        eprintln!(
+            "[spurfowl index] WARNING: dropped {dropped_oob_intervals} target interval(s) starting beyond chromosome length"
+        );
+    }
     if target_records.is_empty() {
         return Err(SpurfowlError::Config(
             "no targets matched any chromosome in the reference FASTA".into(),
@@ -584,11 +667,12 @@ where
     }
     msi_loci.sort_unstable_by_key(|m| (m.chrom_id, m.genomic_start));
 
-    // Build target minimizer table (2-pass counting scatter + inline 1-hit slots, zero HashSet RAM!)
+    // Build target minimizer table (2-pass counting scatter + SoA u32 keys & inline 1-hit slots!)
     let (
         target_bucket_bits,
         target_min_bucket_offsets,
-        mut target_min_buckets,
+        target_min_keys,
+        mut target_min_slots,
         target_min_postings,
     ) = build_minimizer_table(target_raw_pairs, cfg.max_target_occ, hash_bits)?;
 
@@ -600,10 +684,10 @@ where
     let mut total_decoy_bp: u64 = 0;
     let mut decoy_raw_pairs: Vec<(u64, PackedSeedHit)> = Vec::new();
 
-    if cfg.enable_decoys && !target_min_buckets.is_empty() {
+    if cfg.enable_decoys && !target_min_keys.is_empty() {
         let decoy_max_occ = cfg.decoy_max_target_occ.max(1);
         let t_bmask = (1u64 << target_bucket_bits) - 1;
-        let bloom_words = (target_min_buckets.len() * 12 / 64)
+        let bloom_words = (target_min_keys.len() * 12 / 64)
             .next_power_of_two()
             .clamp(1024, 1 << 22);
         let bloom_mask = (bloom_words - 1) as u64;
@@ -613,15 +697,16 @@ where
         for b_idx in 0..num_tb {
             let s = target_min_bucket_offsets[b_idx] as usize;
             let e = target_min_bucket_offsets[b_idx + 1] as usize;
-            for entry in &target_min_buckets[s..e] {
-                let occ = if !entry.is_multi() {
+            for pos in s..e {
+                let slot = target_min_slots[pos];
+                let occ = if !slot.is_multi() {
                     1usize
                 } else {
-                    let (p0, p1) = entry.multi_range();
+                    let (p0, p1) = slot.multi_range();
                     p1 - p0
                 };
                 if occ <= decoy_max_occ {
-                    let h = ((entry.key_lo as u64) << target_bucket_bits) | (b_idx as u64);
+                    let h = ((target_min_keys[pos] as u64) << target_bucket_bits) | (b_idx as u64);
                     let idx = (h & bloom_mask) as usize;
                     bloom[idx] |= (1u64 << ((h >> 12) & 63))
                         | (1u64 << ((h >> 22) & 63))
@@ -690,13 +775,13 @@ where
                             let key_lo = (m.hash >> target_bucket_bits) as u32;
                             let bs = target_min_bucket_offsets[tb] as usize;
                             let be = target_min_bucket_offsets[tb + 1] as usize;
-                            if let Ok(pos) = target_min_buckets[bs..be].binary_search_by_key(&key_lo, |e| e.key_lo) {
-                                let ent = target_min_buckets[bs + pos];
+                            if let Ok(pos) = target_min_keys[bs..be].binary_search(&key_lo) {
+                                let slot = target_min_slots[bs + pos];
                                 let mut tids: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
-                                if !ent.is_multi() {
-                                    tids.push(ent.inline_hit().contig_id());
+                                if !slot.is_multi() {
+                                    tids.push(slot.inline_hit().contig_id());
                                 } else {
-                                    let (p0, p1) = ent.multi_range();
+                                    let (p0, p1) = slot.multi_range();
                                     if p1 - p0 <= decoy_max_occ {
                                         for p in &target_min_postings[p0..p1] {
                                             let tid = p.contig_id();
@@ -816,46 +901,45 @@ where
     let (
         decoy_bucket_bits,
         decoy_min_bucket_offsets,
-        decoy_min_buckets,
+        decoy_min_keys,
+        decoy_min_slots,
         decoy_min_postings,
     ) = build_minimizer_table(decoy_raw_pairs, cfg.max_decoy_occ, hash_bits)?;
 
-    // Mark `SLOT_HAS_DECOY_BIT` on every target bucket entry whose hash exists in `decoy_min_buckets`
+    // Mark `SLOT_HAS_DECOY_BIT` on every target slot whose hash exists in `decoy_min_keys`
     // AND build the compact per-256bp-tile `TargetDecoyBitmap` (~54 KB on human WES) so unique
     // exons skip decoy lookup completely with zero paralog loss!
     let total_decoy_tiles = (total_padded_bp as usize).div_ceil(DECOY_TILE_BP);
-    let mut target_decoy_bitmap = if !decoy_min_buckets.is_empty() {
+    let mut target_decoy_bitmap = if !decoy_min_keys.is_empty() {
         vec![0u8; total_decoy_tiles.div_ceil(8)]
     } else {
         Vec::new()
     };
-    if !decoy_min_buckets.is_empty() {
+    if !decoy_min_keys.is_empty() {
         let mut tile_hits = vec![0u8; total_decoy_tiles];
         let num_b = 1usize << target_bucket_bits;
         let d_bmask = (1u64 << decoy_bucket_bits) - 1;
         for b_idx in 0..num_b {
             let s = target_min_bucket_offsets[b_idx] as usize;
             let e = target_min_bucket_offsets[b_idx + 1] as usize;
-            for entry in &mut target_min_buckets[s..e] {
-                let full_hash = ((entry.key_lo as u64) << target_bucket_bits) | (b_idx as u64);
+            for pos in s..e {
+                let full_hash = ((target_min_keys[pos] as u64) << target_bucket_bits) | (b_idx as u64);
                 let db = (full_hash & d_bmask) as usize;
                 let dk = (full_hash >> decoy_bucket_bits) as u32;
                 let ds = decoy_min_bucket_offsets[db] as usize;
                 let de = decoy_min_bucket_offsets[db + 1] as usize;
-                if decoy_min_buckets[ds..de]
-                    .binary_search_by_key(&dk, |x| x.key_lo)
-                    .is_ok()
-                {
-                    entry.slot |= SLOT_HAS_DECOY_BIT;
-                    if !entry.is_multi() {
-                        let hit = entry.inline_hit();
+                if decoy_min_keys[ds..de].binary_search(&dk).is_ok() {
+                    let slot = &mut target_min_slots[pos];
+                    slot.set_has_decoy();
+                    if !slot.is_multi() {
+                        let hit = slot.inline_hit();
                         let t = &target_records[hit.contig_id() as usize];
                         let tile = ((t.depth_offset + hit.local_offset() as u64) as usize) / DECOY_TILE_BP;
                         if tile < tile_hits.len() {
                             tile_hits[tile] = tile_hits[tile].saturating_add(1);
                         }
                     } else {
-                        let (p0, p1) = entry.multi_range();
+                        let (p0, p1) = slot.multi_range();
                         for &hit in &target_min_postings[p0..p1] {
                             let t = &target_records[hit.contig_id() as usize];
                             let tile = ((t.depth_offset + hit.local_offset() as u64) as usize) / DECOY_TILE_BP;
@@ -867,8 +951,10 @@ where
                 }
             }
         }
-        // Set tile bits (plus ±1 neighbor tile within the same target for PE insert spans)
-        // whenever a tile has >=2 decoy-shared minimizers (or adjacent tiles share >=1+1).
+        // Mark a 256-bp tile whenever it has >=2 decoy-shared minimizers (or adjacent tiles share
+        // >=1+1 across a tile edge). Only smear ±1 neighbor tiles (768 bp) for dense paralog/
+        // pseudogene blocks (hit_here >= 4) so isolated intronic Alu edges in ±200 bp padding do
+        // not falsely smear adjacent clean coding exons.
         for t in &mut target_records {
             if t.seq_len == 0 {
                 continue;
@@ -877,13 +963,18 @@ where
             let t1 = ((t.depth_offset + t.seq_len as u64 - 1) as usize) / DECOY_TILE_BP;
             let mut any = false;
             for (tile, &hit_here) in tile_hits.iter().enumerate().take(t1 + 1).skip(t0) {
-                if hit_here >= 1 {
+                let hit_prev = if tile > t0 { tile_hits[tile - 1] } else { 0 };
+                let hit_next = if tile < t1 { tile_hits[tile + 1] } else { 0 };
+                if hit_here >= 4 {
                     any = true;
                     let lo = tile.saturating_sub(1).max(t0);
                     let hi = (tile + 1).min(t1);
                     for mark in lo..=hi {
                         target_decoy_bitmap[mark >> 3] |= 1u8 << (mark & 7);
                     }
+                } else if hit_here >= 2 || (hit_here >= 1 && (hit_prev >= 1 || hit_next >= 1)) {
+                    any = true;
+                    target_decoy_bitmap[tile >> 3] |= 1u8 << (tile & 7);
                 }
             }
             if any {
@@ -892,15 +983,16 @@ where
         }
     }
 
-    let num_target_keys = target_min_buckets.len() as u64;
+    let num_target_keys = target_min_keys.len() as u64;
     let num_target_postings = target_min_postings.len() as u64;
-    let num_decoy_keys = decoy_min_buckets.len() as u64;
+    let num_decoy_keys = decoy_min_keys.len() as u64;
     let num_decoy_postings = decoy_min_postings.len() as u64;
 
     let mut header = IndexHeader::zeroed();
     header.magic = SIDX_MAGIC;
     header.format_version = SIDX_VERSION;
     header.flags = FLAG_HAS_SECTION_CRC32
+        | FLAG_HAS_AMBIG_RUNS
         | if !decoy_records.is_empty() { FLAG_HAS_DECOYS } else { 0 }
         | if !msi_loci.is_empty() { FLAG_HAS_MSI_LOCI } else { 0 }
         | if !target_decoy_bitmap.is_empty() { FLAG_HAS_DECOY_BITMAP } else { 0 };
@@ -949,15 +1041,18 @@ where
         core_intervals,
         target_seq_2bit,
         target_min_bucket_offsets,
-        target_min_buckets,
+        target_min_keys,
+        target_min_slots,
         target_min_postings,
         decoys: decoy_records,
         decoy_seq_2bit,
         decoy_min_bucket_offsets,
-        decoy_min_buckets,
+        decoy_min_keys,
+        decoy_min_slots,
         decoy_min_postings,
         msi_loci,
         target_decoy_bitmap,
+        target_ambig_runs,
     };
 
     write_sidx(out_path, &mut buffers)?;
@@ -966,20 +1061,22 @@ where
 
 type MinimizerTableBuild = (
     u16,
-    Vec<u64>,
-    Vec<MinBucketEntry>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<MinSlot>,
     Vec<PackedSeedHit>,
 );
 
-/// Build a zero-copy minimizer bucket table using 2-pass counting scatter (zero per-bucket `Vec`
-/// heap allocations!) and inline 1-hit slots (zero posting-array read for unique minimizers!).
+/// Build a zero-copy cache-compact SoA minimizer bucket table (`u32` offsets + `u32` keys +
+/// 8-byte `MinSlot`) using 2-pass counting scatter (zero per-bucket `Vec` heap allocations!)
+/// and inline 1-hit slots (zero posting-array read for unique minimizers!).
 fn build_minimizer_table(
     mut pairs: Vec<(u64, PackedSeedHit)>,
     max_occ: usize,
     hash_bits: u32,
 ) -> Result<MinimizerTableBuild> {
     if pairs.is_empty() {
-        return Ok((1, vec![0, 0, 0], Vec::new(), Vec::new()));
+        return Ok((1, vec![0, 0, 0], Vec::new(), Vec::new(), Vec::new()));
     }
     pairs.par_sort_unstable_by_key(|&(h, hit)| (h, hit.0));
 
@@ -1001,14 +1098,20 @@ fn build_minimizer_table(
         i = j;
     }
 
+    if keys.len() > u32::MAX as usize {
+        return Err(SpurfowlError::InvalidIndex(
+            "minimizer key count overflows u32 bucket offsets".into(),
+        ));
+    }
+
     let min_bits = hash_bits.saturating_sub(32).max(6);
     let desired_bits = (keys.len().max(64) / 2).next_power_of_two().trailing_zeros();
     let bucket_bits = desired_bits.clamp(min_bits, 22) as u16;
     let num_buckets = 1usize << bucket_bits;
     let bucket_mask = (num_buckets - 1) as u64;
 
-    // Pass 1: count entries per bucket (flat u64 array, zero per-bucket Vecs!)
-    let mut offsets = vec![0u64; num_buckets + 1];
+    // Pass 1: count entries per bucket (flat u32 array, zero per-bucket Vecs!)
+    let mut offsets = vec![0u32; num_buckets + 1];
     for &(h, _, _) in &keys {
         let b = (h & bucket_mask) as usize;
         offsets[b + 1] += 1;
@@ -1017,9 +1120,12 @@ fn build_minimizer_table(
         offsets[b + 1] += offsets[b];
     }
 
-    // Pass 2: scatter MinBucketEntry directly into flat `buckets` slice (inline 1-hit vs multi-hit)
+    // Pass 2: scatter SoA `bucket_keys: Vec<u32>` + `bucket_slots: Vec<MinSlot>` directly!
+    // Because `keys` is strictly ascending in full hash `h`, every bucket slice is strictly
+    // ascending in `key_lo = (h >> bucket_bits)` by construction (no per-bucket sort needed!).
     let total_keys = offsets[num_buckets] as usize;
-    let mut buckets = vec![MinBucketEntry::zeroed(); total_keys];
+    let mut bucket_keys = vec![0u32; total_keys];
+    let mut bucket_slots = vec![MinSlot::zeroed(); total_keys];
     let mut write_pos = offsets[..num_buckets].to_vec();
     let mut postings: Vec<PackedSeedHit> = Vec::new();
 
@@ -1029,8 +1135,9 @@ fn build_minimizer_table(
         let slot_idx = write_pos[b] as usize;
         write_pos[b] += 1;
 
+        bucket_keys[slot_idx] = key_lo;
         if cnt == 1 {
-            buckets[slot_idx] = MinBucketEntry::inline(key_lo, pairs[start].1, false);
+            bucket_slots[slot_idx] = MinSlot::inline(pairs[start].1, false);
         } else {
             let p_off_u64 = postings.len() as u64;
             if p_off_u64 > u32::MAX as u64 {
@@ -1041,21 +1148,18 @@ fn build_minimizer_table(
             for &(_, hit) in &pairs[start..start + cnt] {
                 postings.push(hit);
             }
-            buckets[slot_idx] =
-                MinBucketEntry::multi(key_lo, p_off_u64 as u32, cnt as u16, false);
+            bucket_slots[slot_idx] = MinSlot::multi(p_off_u64 as u32, cnt as u16, false);
         }
     }
 
-    // Sort each bucket slice by `key_lo` for fast binary/linear probe
+    #[cfg(debug_assertions)]
     for b in 0..num_buckets {
         let s = offsets[b] as usize;
         let e = offsets[b + 1] as usize;
-        if e - s > 1 {
-            buckets[s..e].sort_unstable_by_key(|x| x.key_lo);
-        }
+        debug_assert!(bucket_keys[s..e].windows(2).all(|w| w[0] < w[1]));
     }
 
-    Ok((bucket_bits, offsets, buckets, postings))
+    Ok((bucket_bits, offsets, bucket_keys, bucket_slots, postings))
 }
 
 fn merge_u32_intervals(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {

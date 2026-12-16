@@ -32,3 +32,5 @@
 **/*.gtf.gz
 Rplots.pdf
 .DS_Store
+__pycache__/
+*.pyc

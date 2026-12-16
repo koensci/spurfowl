@@ -29,8 +29,31 @@ pub struct QualFastqChunk {
     pub seqs: Vec<u8>,
     pub quals: Vec<u8>,
     pub offsets: Vec<u32>,
+    /// 64-bit hash of each stripped read name (`@NAME`, before whitespace, minus `/1` or `/2`)
+    /// for O(1) paired-end R1/R2 synchronization verification.
+    pub name_hashes: Vec<u64>,
     /// Populated only when `umi_mode != UmiMode::None` (otherwise empty, 0 bytes).
     pub umi_hashes: Vec<u64>,
+}
+
+/// Fast 64-bit FNV-1a hash of a stripped FASTQ read name (drops leading `@`, anything after
+/// ASCII whitespace, and trailing `/1` or `/2` mate suffix).
+#[inline]
+fn hash_read_name(header_line: &[u8]) -> u64 {
+    let mut s = header_line.strip_prefix(b"@").unwrap_or(header_line);
+    if let Some(ws) = s.iter().position(|&b| b == b' ' || b == b'\t') {
+        s = &s[..ws];
+    }
+    if s.len() >= 2 && s[s.len() - 2] == b'/' && (s[s.len() - 1] == b'1' || s[s.len() - 1] == b'2')
+    {
+        s = &s[..s.len() - 2];
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 impl QualFastqChunk {
@@ -41,6 +64,7 @@ impl QualFastqChunk {
             seqs: Vec::with_capacity(max_records * 152),
             quals: Vec::with_capacity(max_records * 152),
             offsets,
+            name_hashes: Vec::with_capacity(max_records),
             umi_hashes: if store_umis {
                 Vec::with_capacity(max_records)
             } else {
@@ -55,6 +79,7 @@ impl QualFastqChunk {
         self.quals.clear();
         self.offsets.clear();
         self.offsets.push(0);
+        self.name_hashes.clear();
         self.umi_hashes.clear();
     }
 
@@ -153,11 +178,11 @@ fn open_fastq_stream(path: &Path) -> Result<Box<dyn BufRead + Send>> {
             Ok(Box::new(stdin))
         }
     } else {
-        let mut f = File::open(path)?;
+        let mut f = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
         let mut magic = [0u8; 2];
-        let n = f.read(&mut magic)?;
+        let n = f.read(&mut magic).map_err(|e| SpurfowlError::io_path(path, e))?;
         let is_gz = n >= 2 && magic == [0x1f, 0x8b];
-        let f2 = File::open(path)?;
+        let f2 = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
         if is_gz {
             Ok(Box::new(BufReader::with_capacity(
                 512 * 1024,
@@ -221,9 +246,18 @@ impl FastqReader {
 
     /// Append one FASTQ record directly into flat `chunk`. Returns `Ok(false)` at EOF.
     pub fn read_into_chunk(&mut self, chunk: &mut QualFastqChunk, record_umi: bool) -> Result<bool> {
-        // 1. Header line (only line 1 may advance to next lane on EOF)
+        self.read_into_chunk_opt(chunk, record_umi, true)
+    }
+
+    fn read_into_chunk_opt(
+        &mut self,
+        chunk: &mut QualFastqChunk,
+        record_umi: bool,
+        allow_next_lane: bool,
+    ) -> Result<bool> {
+        // 1. Header line (only R1 / single-end line 1 may advance to next lane on EOF)
         loop {
-            if !self.read_line_into_scratch(true)? {
+            if !self.read_line_into_scratch(allow_next_lane)? {
                 return Ok(false);
             }
             if !self.line_buf.is_empty() {
@@ -236,6 +270,7 @@ impl FastqReader {
                 String::from_utf8_lossy(&self.line_buf)
             )));
         }
+        chunk.name_hashes.push(hash_read_name(&self.line_buf));
         if record_umi && self.umi_mode != UmiMode::None {
             chunk
                 .umi_hashes
@@ -342,17 +377,35 @@ impl PairedFastqReader {
                         pair_chunk.r2.len()
                     )));
                 }
+                if pair_chunk.r1.name_hashes != pair_chunk.r2.name_hashes {
+                    let bad_idx = pair_chunk
+                        .r1
+                        .name_hashes
+                        .iter()
+                        .zip(&pair_chunk.r2.name_hashes)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    return Err(SpurfowlError::Parse(format!(
+                        "R1 and R2 FASTQ read names are out of sync at chunk {chunk_id} pair {bad_idx}"
+                    )));
+                }
             }
             Self::Interleaved { stream } => {
                 let rec_umi = stream.umi_mode != UmiMode::None;
-                for _ in 0..max_pairs {
-                    if !stream.read_into_chunk(&mut pair_chunk.r1, rec_umi)? {
+                for pi in 0..max_pairs {
+                    if !stream.read_into_chunk_opt(&mut pair_chunk.r1, rec_umi, true)? {
                         break;
                     }
-                    if !stream.read_into_chunk(&mut pair_chunk.r2, false)? {
+                    // R2 must reside in the SAME lane file as R1 (allow_next_lane = false)!
+                    if !stream.read_into_chunk_opt(&mut pair_chunk.r2, false, false)? {
                         return Err(SpurfowlError::Parse(
                             "interleaved FASTQ ended after R1 without matching R2".into(),
                         ));
+                    }
+                    if pair_chunk.r1.name_hashes[pi] != pair_chunk.r2.name_hashes[pi] {
+                        return Err(SpurfowlError::Parse(format!(
+                            "interleaved FASTQ R1 and R2 read names are out of sync at chunk {chunk_id} pair {pi}"
+                        )));
                     }
                 }
             }

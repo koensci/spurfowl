@@ -2,7 +2,8 @@
 //! padded targets (with inline 1-hit fast path) and competitive decoys, plus paired `R1 ∩ R2`
 //! target intersection prioritization before extension.
 
-use crate::index::{MinimizerLookup, MmapIndex, PackedSeedHit};
+use crate::index::format::find_in_bucket_idx;
+use crate::index::{MmapIndex, PackedSeedHit};
 use crate::seq::{extract_minimizers_into, Minimizer};
 
 const INIT_TABLE_CAP: usize = 64;
@@ -20,6 +21,8 @@ pub struct SeedCandidate {
     pub hit_count: u16,
     /// True if any seed hit in this cluster differed in exact diagonal (suggesting an indel).
     pub has_diag_shift: bool,
+    /// True if diagonal shift exceeds ±6 bp (requires ±24 bp wide Gotoh band immediately).
+    pub need_wide_band: bool,
     /// True if paired `R1 ∩ R2` intersection confirmed a concordant mate on this chromosome.
     pub pair_boosted: bool,
 }
@@ -93,7 +96,7 @@ impl OpenSeedTable {
     }
 
     #[inline]
-    fn insert(&mut self, contig_id: u32, is_rc: bool, diag: i32) {
+    fn insert(&mut self, contig_id: u32, is_rc: bool, diag: i32) -> u16 {
         // Bucket width = 32 bp (matches ±24 bp Gotoh band cleanly)
         let diag_bucket = ((diag >> 5) as u32) as u64;
         let key = ((contig_id as u64) << 33) | ((is_rc as u64) << 32) | diag_bucket;
@@ -109,7 +112,7 @@ impl OpenSeedTable {
                 slot.diag_max = diag;
                 slot.hit_count = 1;
                 self.used_indices.push(idx as u32);
-                return;
+                return 1;
             }
             if slot.key == key {
                 slot.hit_count = slot.hit_count.saturating_add(1);
@@ -119,7 +122,7 @@ impl OpenSeedTable {
                 if diag > slot.diag_max {
                     slot.diag_max = diag;
                 }
-                return;
+                return slot.hit_count;
             }
             idx = (idx + 1) & self.cap_mask;
         }
@@ -146,12 +149,14 @@ impl OpenSeedTable {
             let contig_id = (s.key >> 33) as u32;
             let is_rc = ((s.key >> 32) & 1) != 0;
             let mid_diag = s.diag_min + (s.diag_max - s.diag_min) / 2;
+            let diag_span = s.diag_max.saturating_sub(s.diag_min);
             out.push(SeedCandidate {
                 contig_id,
                 is_rc,
                 diag: mid_diag,
                 hit_count: s.hit_count,
-                has_diag_shift: s.diag_max != s.diag_min,
+                has_diag_shift: diag_span > 0,
+                need_wide_band: diag_span > 6,
                 pair_boosted: false,
             });
         }
@@ -164,12 +169,16 @@ impl OpenSeedTable {
                     && out[r].is_rc == out[w].is_rc
                     && (out[r].diag - out[w].diag) <= 24
                 {
+                    let span = (out[r].diag - out[w].diag).abs();
                     let total = out[w].hit_count.saturating_add(out[r].hit_count);
                     if out[r].hit_count > out[w].hit_count {
                         out[w].diag = out[r].diag;
                     }
                     out[w].hit_count = total;
                     out[w].has_diag_shift = true;
+                    if span > 6 || out[r].need_wide_band {
+                        out[w].need_wide_band = true;
+                    }
                 } else {
                     w += 1;
                     out[w] = out[r];
@@ -221,7 +230,7 @@ fn record_hit_into_table(
     m: Minimizer,
     read_len: i32,
     k: i32,
-) {
+) -> u16 {
     let read_is_rc = m.is_rc ^ p.is_rc();
     let q_pos = if !read_is_rc {
         m.pos as i32
@@ -229,7 +238,7 @@ fn record_hit_into_table(
         read_len - (m.pos as i32) - k
     };
     let diag = (p.local_offset() as i32) - q_pos;
-    table.insert(p.contig_id(), read_is_rc, diag);
+    table.insert(p.contig_id(), read_is_rc, diag)
 }
 
 /// Extract minimizers from `fwd_seq` and cluster target seed hits via L1 open-addressing table.
@@ -256,21 +265,57 @@ pub fn collect_target_seeds(
     }
 
     let k_i32 = k as i32;
-    for &m in &scratch.mins {
-        if let Some(lookup) = idx.lookup_target_minimizer(m.hash) {
-            if lookup.has_decoy() {
+    let t = idx.target_minimizer_tables();
+    let (bits, offsets, keys, slots, all_postings, bloom) =
+        (t.bucket_bits, t.offsets, t.keys, t.slots, t.postings, t.bloom);
+    let mask = (1u64 << bits) - 1;
+    let mut ranges = [(0usize, 0usize, 0u32); 64];
+    let mut matched = [u32::MAX; 64];
+
+    for chunk in scratch.mins.chunks(64) {
+        let clen = chunk.len();
+        for (i, &m) in chunk.iter().enumerate() {
+            if !bloom.may_contain(m.hash) {
+                ranges[i] = (0, 0, 0);
+                continue;
+            }
+            let b_idx = (m.hash & mask) as usize;
+            let key_lo = (m.hash >> bits) as u32;
+            ranges[i] = (offsets[b_idx] as usize, offsets[b_idx + 1] as usize, key_lo);
+        }
+        for i in 0..clen {
+            let (s, e, key_lo) = ranges[i];
+            matched[i] = if s == e {
+                u32::MAX
+            } else if let Some(rel) = find_in_bucket_idx(&keys[s..e], key_lo) {
+                (s + rel) as u32
+            } else {
+                u32::MAX
+            };
+        }
+        for (i, &m) in chunk.iter().enumerate() {
+            let slot_idx = matched[i];
+            if slot_idx == u32::MAX {
+                continue;
+            }
+            let slot = slots[slot_idx as usize];
+            if slot.has_decoy() {
                 scratch.saw_decoy_collision = true;
                 scratch.decoy_collision_hits = scratch.decoy_collision_hits.saturating_add(1);
             }
-            match lookup {
-                MinimizerLookup::Inline { hit, .. } => {
-                    record_hit_into_table(&mut scratch.table, hit, m, read_len, k_i32);
-                }
-                MinimizerLookup::Multi { postings, .. } => {
-                    scratch.unique_inline_only = false;
-                    for &p in postings {
-                        record_hit_into_table(&mut scratch.table, p, m, read_len, k_i32);
-                    }
+            if !slot.is_multi() {
+                record_hit_into_table(
+                    &mut scratch.table,
+                    slot.inline_hit(),
+                    m,
+                    read_len,
+                    k_i32,
+                );
+            } else {
+                scratch.unique_inline_only = false;
+                let (ps, pe) = slot.multi_range();
+                for &p in &all_postings[ps..pe] {
+                    record_hit_into_table(&mut scratch.table, p, m, read_len, k_i32);
                 }
             }
         }
@@ -307,7 +352,7 @@ pub fn boost_paired_target_intersection(
                 continue;
             }
             let pos2 = (t2.padded_start as i64 + c2.diag as i64).max(0) as u32;
-            if pos1.abs_diff(pos2) <= span_lim {
+            if pos1.abs_diff(pos2) <= span_lim && c1.hit_count.saturating_add(c2.hit_count) >= 4 {
                 c1.pair_boosted = true;
                 c2.pair_boosted = true;
                 any_boost = true;
@@ -345,23 +390,144 @@ pub fn collect_decoy_seeds(
     }
     let k_i32 = idx.header().minimizer_k as i32;
     let rlen = read_len as i32;
+    let t = idx.decoy_minimizer_tables();
+    let (bits, offsets, keys, slots, all_postings, bloom) =
+        (t.bucket_bits, t.offsets, t.keys, t.slots, t.postings, t.bloom);
+    let mask = (1u64 << bits) - 1;
+    let mut ranges = [(0usize, 0usize, 0u32); 64];
+    let mut matched = [u32::MAX; 64];
 
-    for &m in &scratch.mins {
-        if let Some(lookup) = idx.lookup_decoy_minimizer(m.hash) {
-            match lookup {
-                MinimizerLookup::Inline { hit, .. } => {
-                    record_hit_into_table(&mut scratch.table, hit, m, rlen, k_i32);
-                }
-                MinimizerLookup::Multi { postings, .. } => {
-                    for &p in postings {
-                        record_hit_into_table(&mut scratch.table, p, m, rlen, k_i32);
-                    }
+    for chunk in scratch.mins.chunks(64) {
+        let clen = chunk.len();
+        for (i, &m) in chunk.iter().enumerate() {
+            if !bloom.may_contain(m.hash) {
+                ranges[i] = (0, 0, 0);
+                continue;
+            }
+            let b_idx = (m.hash & mask) as usize;
+            let key_lo = (m.hash >> bits) as u32;
+            ranges[i] = (offsets[b_idx] as usize, offsets[b_idx + 1] as usize, key_lo);
+        }
+        for i in 0..clen {
+            let (s, e, key_lo) = ranges[i];
+            matched[i] = if s == e {
+                u32::MAX
+            } else if let Some(rel) = find_in_bucket_idx(&keys[s..e], key_lo) {
+                (s + rel) as u32
+            } else {
+                u32::MAX
+            };
+        }
+        for (i, &m) in chunk.iter().enumerate() {
+            let slot_idx = matched[i];
+            if slot_idx == u32::MAX {
+                continue;
+            }
+            let slot = slots[slot_idx as usize];
+            if !slot.is_multi() {
+                record_hit_into_table(
+                    &mut scratch.table,
+                    slot.inline_hit(),
+                    m,
+                    rlen,
+                    k_i32,
+                );
+            } else {
+                let (ps, pe) = slot.multi_range();
+                for &p in &all_postings[ps..pe] {
+                    record_hit_into_table(&mut scratch.table, p, m, rlen, k_i32);
                 }
             }
         }
     }
 
     scratch.table.drain_ranked(max_candidates, &mut scratch.decoy_candidates);
+}
+
+/// Fast short-circuit check for off-target reads (0 target hits): returns `true` as soon as
+/// any decoy diagonal cluster reaches `>= min_hits`, skipping remaining minimizer lookups and
+/// avoiding `drain_ranked` sorting whenever possible.
+pub fn has_decoy_seed_cluster(
+    idx: &MmapIndex,
+    read_len: usize,
+    min_hits: u16,
+    scratch: &mut SeedScratch,
+) -> bool {
+    scratch.table.clear();
+    scratch.decoy_candidates.clear();
+    if idx.decoys().is_empty() || scratch.mins.is_empty() || min_hits == 0 {
+        return false;
+    }
+    let k_i32 = idx.header().minimizer_k as i32;
+    let rlen = read_len as i32;
+    let t = idx.decoy_minimizer_tables();
+    let (bits, offsets, keys, slots, all_postings, bloom) =
+        (t.bucket_bits, t.offsets, t.keys, t.slots, t.postings, t.bloom);
+    let mask = (1u64 << bits) - 1;
+    let total_mins = scratch.mins.len();
+    let mut matched_mins = 0usize;
+    let mut processed = 0usize;
+    let mut ranges = [(0usize, 0usize, 0u32); 8];
+
+    for chunk in scratch.mins.chunks(8) {
+        for (i, &m) in chunk.iter().enumerate() {
+            if !bloom.may_contain(m.hash) {
+                ranges[i] = (0, 0, 0);
+                continue;
+            }
+            let b_idx = (m.hash & mask) as usize;
+            let key_lo = (m.hash >> bits) as u32;
+            ranges[i] = (offsets[b_idx] as usize, offsets[b_idx + 1] as usize, key_lo);
+        }
+        for (i, &m) in chunk.iter().enumerate() {
+            processed += 1;
+            let (s, e, key_lo) = ranges[i];
+            if s == e {
+                if matched_mins + (total_mins - processed) < min_hits as usize {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(rel) = find_in_bucket_idx(&keys[s..e], key_lo) {
+                matched_mins += 1;
+                let slot = slots[s + rel];
+                if !slot.is_multi() {
+                    if record_hit_into_table(
+                        &mut scratch.table,
+                        slot.inline_hit(),
+                        m,
+                        rlen,
+                        k_i32,
+                    ) >= min_hits
+                    {
+                        return true;
+                    }
+                } else {
+                    let (ps, pe) = slot.multi_range();
+                    for &p in &all_postings[ps..pe] {
+                        if record_hit_into_table(&mut scratch.table, p, m, rlen, k_i32) >= min_hits
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if matched_mins + (total_mins - processed) < min_hits as usize {
+                return false;
+            }
+        }
+    }
+
+    if matched_mins < min_hits as usize {
+        return false;
+    }
+    // Only run bucket-boundary merge if `>= min_hits` minimizers hit decoys without a single
+    // bucket reaching `min_hits` (handles clusters straddling a 32-bp bucket edge).
+    scratch.table.drain_ranked(1, &mut scratch.decoy_candidates);
+    scratch
+        .decoy_candidates
+        .first()
+        .is_some_and(|c| c.hit_count >= min_hits)
 }
 
 /// Prioritize concordant `R1 ∩ R2` decoy pairs (same `decoy_id`, opposite strands, within
@@ -381,6 +547,7 @@ pub fn boost_paired_decoy_intersection(
             if c1.contig_id == c2.contig_id
                 && c1.is_rc != c2.is_rc
                 && c1.diag.abs_diff(c2.diag) <= span_lim
+                && c1.hit_count.saturating_add(c2.hit_count) >= 4
             {
                 c1.pair_boosted = true;
                 c2.pair_boosted = true;

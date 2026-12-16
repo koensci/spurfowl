@@ -137,6 +137,15 @@ pub fn find_pe_dovetail_len(r1: &[u8], r2: &[u8]) -> Option<usize> {
         return None;
     }
 
+    // Hoist lowercase normalization check ONCE per pair (outside the 2-probe loop).
+    let r2_upper_buf: Option<Vec<u8>> = if r2.iter().any(|&b| b >= b'a') {
+        Some(r2.iter().map(|&b| ASCII_NORM[b as usize]).collect())
+    } else {
+        None
+    };
+    let r2_scan: &[u8] = r2_upper_buf.as_deref().unwrap_or(r2);
+    let max_pos = l2.saturating_sub(16);
+
     // Try two well-spaced 16-bp probes near the 5' end of R1 (offset 4 skips NovaSeq cycle-0 'N';
     // offset 18 rescues pairs with a sequencing error inside bases 4..20).
     let probe_offsets: [usize; 2] = [4, 18];
@@ -161,15 +170,6 @@ pub fn find_pe_dovetail_len(r1: &[u8], r2: &[u8]) -> Option<usize> {
 
         // Zero-setup SIMD 1-byte scan (`memchr`) + exact 16-byte probe check (~15x faster than
         // rebuilding a Two-Way `memmem::Finder` per read pair!).
-        // In an inward FR dovetail of fragment length `ov`, `r1[p_off .. p_off + 16]` equals
-        // Fast single-byte `memchr` scan for `rc_probe` inside `r2` (case-insensitive when lowercase present).
-        let r2_upper_buf: Option<Vec<u8>> = if r2.iter().any(|&b| b >= b'a') {
-            Some(r2.iter().map(|&b| ASCII_NORM[b as usize]).collect())
-        } else {
-            None
-        };
-        let r2_scan: &[u8] = r2_upper_buf.as_deref().unwrap_or(r2);
-        let max_pos = l2.saturating_sub(16);
         let b0 = rc_probe[0];
         let b7 = rc_probe[7];
         let b15 = rc_probe[15];
@@ -273,9 +273,18 @@ pub fn trim_polyg_3p_len(seq: &[u8]) -> Option<usize> {
 /// Find the earliest 3'-adapter start position in `seq` using precompiled Wave-0 searchers
 /// (active universal kits + deduplicated custom 12-mer adapter + 5–8 bp anchored 3'-end stubs).
 #[inline]
-pub fn find_3p_adapter_pos(seq: &[u8], is_r2: bool, profile: &AdapterProfile) -> Option<usize> {
+pub fn find_3p_adapter_pos(
+    seq: &[u8],
+    is_r2: bool,
+    profile: &AdapterProfile,
+    allow_short_stubs: bool,
+) -> Option<usize> {
     let n = seq.len();
     if n < MIN_TRIMMED_LEN + 5 {
+        return None;
+    }
+    let finders = if is_r2 { &profile.r2_finders } else { &profile.r1_finders };
+    if finders.is_empty() && profile.probed_fragments > 0 {
         return None;
     }
     let raw_search = &seq[MIN_TRIMMED_LEN..];
@@ -287,11 +296,11 @@ pub fn find_3p_adapter_pos(seq: &[u8], is_r2: bool, profile: &AdapterProfile) ->
     let search_slice: &[u8] = upper_buf.as_deref().unwrap_or(raw_search);
     let mut best: Option<usize> = None;
 
-    let finders = if is_r2 { &profile.r2_finders } else { &profile.r1_finders };
     if !finders.is_empty() {
         for ca in finders {
             let adp = &ca.full;
-            if let Some(rel) = ca.finder.find(search_slice) {
+            let mut found_seed_match = false;
+            for rel in ca.finder.find_iter(search_slice) {
                 let pos = MIN_TRIMMED_LEN + rel;
                 let chk = adp.len().min(n - pos);
                 let mut matches = 0usize;
@@ -302,8 +311,11 @@ pub fn find_3p_adapter_pos(seq: &[u8], is_r2: bool, profile: &AdapterProfile) ->
                 }
                 if matches * 100 >= chk * 85 {
                     best = Some(best.map_or(pos, |b| b.min(pos)));
+                    found_seed_match = true;
+                    break;
                 }
-            } else if ca.check_short_stubs {
+            }
+            if !found_seed_match && allow_short_stubs && ca.check_short_stubs {
                 for stub_len in (5..=8).rev() {
                     if n >= MIN_TRIMMED_LEN + stub_len
                         && seq[n - stub_len..].eq_ignore_ascii_case(&adp[..stub_len])
@@ -543,13 +555,15 @@ pub fn compute_paired_trim(r1: &[u8], r2: &[u8], profile: &AdapterProfile) -> Pa
     }
 
     // 3. Built-in + Wave-0 custom 3'-adapter prefix / anchored stub trimming
-    if let Some(p1) = find_3p_adapter_pos(&r1[..res.r1_len], false, profile) {
+    // Skip probabilistic 5-8 bp stub trimming when exact PE dovetail overlap already trimmed the read!
+    let allow_stubs = !res.trimmed_dovetail;
+    if let Some(p1) = find_3p_adapter_pos(&r1[..res.r1_len], false, profile, allow_stubs) {
         if p1 < res.r1_len {
             res.r1_len = p1;
             res.trimmed_adapter = true;
         }
     }
-    if let Some(p2) = find_3p_adapter_pos(&r2[..res.r2_len], true, profile) {
+    if let Some(p2) = find_3p_adapter_pos(&r2[..res.r2_len], true, profile, allow_stubs) {
         if p2 < res.r2_len {
             res.r2_len = p2;
             res.trimmed_adapter = true;
@@ -569,7 +583,7 @@ pub fn compute_single_trim(r1: &[u8], profile: &AdapterProfile) -> (usize, bool,
         len = t;
         polyg = true;
     }
-    if let Some(p) = find_3p_adapter_pos(&r1[..len], false, profile) {
+    if let Some(p) = find_3p_adapter_pos(&r1[..len], false, profile, true) {
         if p < len {
             len = p;
             adp = true;
@@ -685,6 +699,6 @@ mod tests {
             ch.r2.offsets.push(ch.r2.seqs.len() as u32);
         }
         let prof = probe_adapter_profile_paired(&[ch]);
-        assert_eq!(find_3p_adapter_pos(&r1, false, &prof), Some(bio_lo.len()));
+        assert_eq!(find_3p_adapter_pos(&r1, false, &prof, true), Some(bio_lo.len()));
     }
 }

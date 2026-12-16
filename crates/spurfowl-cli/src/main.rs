@@ -12,7 +12,7 @@ use std::time::Instant;
 use spurfowl_core::active_region::synthesize_probes_from_assembled;
 use spurfowl_core::biomarkers::{
     compute_capture_qc, compute_msi, compute_tmb, estimate_contamination, infer_dna_sex,
-    write_msi_tsv, write_tmb_tsv,
+    write_msi_tsv, write_tmb_tsv, TmbReport,
 };
 use spurfowl_core::cnv::{
     call_cnv_and_purity_full, gc_and_length_normalized_log2_depth, write_cnv_focal_tsv,
@@ -32,7 +32,10 @@ use spurfowl_core::microbial::{summarize_microbial, write_microbial_tsv, DEFAULT
 use spurfowl_core::orf::OrfAnnotator;
 use spurfowl_core::pileup::{pack_alt_key, pack_genomic_key, run_single_pass_profile, ProfileConfig};
 use spurfowl_core::seq::base_to_2bit;
-use spurfowl_core::sann::{bind_sann_to_sidx, build_sann_from_files, BuildDbConfig, MmapAnn, GNOMAD_FLAG_COMMON_BAF};
+use spurfowl_core::sann::{
+    bind_sann_to_sidx, build_sann_from_files, BuildDbConfig, MmapAnn, SannBinding,
+    GNOMAD_FLAG_COMMON_BAF,
+};
 use spurfowl_core::sprof::{read_sprof_with_meta, write_sprof_with_meta, SprofMeta};
 use spurfowl_core::variants::{
     call_variants, write_variants_tsv_gz, write_variants_vcf_gz, CallingMode, VariantCallConfig,
@@ -56,7 +59,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Build a zero-copy `.sidx` v2 padded-target + whole-genome competitive decoy index.
+    /// Build a zero-copy `.sidx` v3 padded-target + whole-genome competitive decoy index.
     Index {
         /// Reference genome FASTA (plain or `.fa.gz`).
         #[arg(long = "fasta")]
@@ -73,7 +76,7 @@ enum Commands {
         /// Symmetric target padding in bp (default `200` bp to cover splice flanks & capture shoulders).
         #[arg(long = "pad", default_value_t = 200)]
         pad: u32,
-        /// Minimizer k-mer size (odd, 13..=25, default `19`).
+        /// Minimizer k-mer size (odd, 5..=27, default `19`).
         #[arg(short = 'k', long = "k", default_value_t = 19)]
         k: usize,
         /// Minimizer window size (default `8` for 8-wide SWAR fast path).
@@ -149,7 +152,7 @@ enum Commands {
 
     /// Single-sample WES / targeted DNA panel profiling (germline or tumor-only somatic).
     Profile {
-        /// Path to `.sidx` v2 index.
+        /// Path to `.sidx` v3 index.
         #[arg(short = 'x', long = "index")]
         index: PathBuf,
         /// Optional `.sann` v1 companion annotation/fingerprint/microbial DB.
@@ -209,6 +212,14 @@ enum Commands {
         /// Minimum VAF (default `0.05`).
         #[arg(long = "min-vaf", default_value_t = 0.05)]
         min_vaf: f64,
+        /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
+        #[arg(long = "max-arena-mb", default_value_t = 192)]
+        max_arena_mb: usize,
+        /// Allow loading a `.sann` database even if REF-base spot-check mismatches exceed 1%.
+        #[arg(long = "force-sann", default_value_t = false)]
+        force_sann: bool,
+        #[arg(long = "chunk-size", hide = true)]
+        chunk_size: Option<usize>,
     },
 
     /// Paired Tumor-Normal somatic WES / panel profiling (from raw FASTQs OR `.sprof` checkpoints).
@@ -261,6 +272,14 @@ enum Commands {
         min_alt: u32,
         #[arg(long = "min-vaf", default_value_t = 0.05)]
         min_vaf: f64,
+        /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
+        #[arg(long = "max-arena-mb", default_value_t = 192)]
+        max_arena_mb: usize,
+        /// Allow loading a `.sann` database even if REF-base spot-check mismatches exceed 1%.
+        #[arg(long = "force-sann", default_value_t = false)]
+        force_sann: bool,
+        #[arg(long = "chunk-size", hide = true)]
+        chunk_size: Option<usize>,
     },
 
     /// Multi-sample cohort WES QC, pairwise sample-swap kinship, and CNV Panel-of-Normals (PoN) builder.
@@ -284,6 +303,12 @@ enum Commands {
         /// Disable automatic Wave-0 3'-adapter, 2-color poly-G, and PE dovetail trimming (enabled by default).
         #[arg(long = "no-adapter-trim", default_value_t = false)]
         no_adapter_trim: bool,
+        /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
+        #[arg(long = "max-arena-mb", default_value_t = 192)]
+        max_arena_mb: usize,
+        /// Allow loading a `.sann` database even if REF-base spot-check mismatches exceed 1%.
+        #[arg(long = "force-sann", default_value_t = false)]
+        force_sann: bool,
     },
 }
 
@@ -300,9 +325,13 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Some(t) = cli.threads {
-        if t > 0 {
-            let _ = rayon::ThreadPoolBuilder::new().num_threads(t).build_global();
+        if t == 0 {
+            return Err(SpurfowlError::Config("--threads must be >= 1".into()));
         }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .build_global()
+            .map_err(|e| SpurfowlError::Config(format!("failed to configure thread pool: {e}")))?;
     }
 
     match cli.command {
@@ -417,6 +446,7 @@ fn run() -> Result<()> {
                     b.ref_checked,
                     b.ref_mismatches
                 );
+                verify_sann_binding(&db, &ann, &b, false)?;
             }
         }
 
@@ -441,23 +471,56 @@ fn run() -> Result<()> {
             min_dp,
             min_alt,
             min_vaf,
+            max_arena_mb,
+            force_sann,
+            chunk_size,
         } => {
             let t0 = Instant::now();
+            validate_vaf(min_vaf)?;
             let calling_mode = CallingMode::parse(&mode)
                 .ok_or_else(|| SpurfowlError::Config(format!("invalid --mode: {mode}")))?;
+            if calling_mode == CallingMode::PairedSomatic {
+                return Err(SpurfowlError::Config(
+                    "--mode paired is only valid for `spurfowl somatic` (use `germline` or `somatic` in `profile`)".into(),
+                ));
+            }
             let umi = UmiMode::parse(&umi_mode)
                 .ok_or_else(|| SpurfowlError::Config(format!("invalid --umi-mode: {umi_mode}")))?;
+            if let Some(ref p) = gtf {
+                File::open(p).map_err(|e| SpurfowlError::io_path(p, e))?;
+            }
+            if let Some(ref p) = cnv_pon {
+                File::open(p).map_err(|e| SpurfowlError::io_path(p, e))?;
+            }
             let idx = MmapIndex::open(&index)?;
             let ann = match db {
                 Some(ref p) => Some(MmapAnn::open(p)?),
                 None => None,
             };
-            let binding = ann.as_ref().map(|a| bind_sann_to_sidx(a, &idx));
-            let eff_min_dp = min_dp.unwrap_or(if calling_mode == CallingMode::Germline { 5 } else { 10 });
-            let eff_min_alt = min_alt.unwrap_or(if calling_mode == CallingMode::Germline { 2 } else { 3 });
-            let eff_site_mapq = min_mapq.unwrap_or(if calling_mode == CallingMode::Germline { 38 } else { 35 });
+            let binding = match (db.as_ref(), ann.as_ref()) {
+                (Some(p), Some(a)) => {
+                    let b = bind_sann_to_sidx(a, &idx);
+                    verify_sann_binding(p, a, &b, force_sann)?;
+                    Some(b)
+                }
+                _ => None,
+            };
+            let mut vcfg = VariantCallConfig::for_mode(calling_mode);
+            if let Some(d) = min_dp {
+                vcfg.min_dp = d;
+            }
+            if let Some(a) = min_alt {
+                vcfg.min_alt = a;
+            }
+            if let Some(mq) = min_mapq {
+                vcfg.min_mapq = mq as f64;
+            }
+            vcfg.min_bq = min_bq as f64;
+            vcfg.min_vaf = min_vaf;
+            let eff_min_dp = vcfg.min_dp;
+            let eff_min_alt = vcfg.min_alt;
             let pileup_mapq = min_mapq.map(|m| m.min(10)).unwrap_or(10);
-            let pcfg = ProfileConfig {
+            let mut pcfg = ProfileConfig {
                 r1,
                 r2,
                 interleaved,
@@ -467,8 +530,12 @@ fn run() -> Result<()> {
                 min_bq,
                 min_mapq: pileup_mapq,
                 keep_singletons: keep_singletons || eff_min_alt <= 1,
+                max_arena_bytes: max_arena_mb.max(1).saturating_mul(1024 * 1024),
                 ..ProfileConfig::default()
             };
+            if let Some(cs) = chunk_size {
+                pcfg.chunk_size = cs.max(1);
+            }
             let profile = run_single_pass_profile(&idx, ann.as_ref(), binding.as_ref(), &pcfg)?;
             if let Some(ref tp_path) = emit_profile {
                 ensure_parent_dir(tp_path)?;
@@ -482,19 +549,10 @@ fn run() -> Result<()> {
                 None => None,
             };
             let pon = match cnv_pon {
-                Some(ref p) => Some(CnvPonBaseline::from_tsv(p, idx.targets().len())?),
+                Some(ref p) => Some(CnvPonBaseline::from_tsv_for_index(p, &idx)?),
                 None => None,
             };
 
-            let vcfg = VariantCallConfig {
-                mode: calling_mode,
-                min_dp: eff_min_dp,
-                min_alt: eff_min_alt,
-                min_vaf,
-                min_bq: min_bq as f64,
-                min_mapq: eff_site_mapq as f64,
-                ..VariantCallConfig::default()
-            };
             let variants = call_variants(&idx, &profile, ann.as_ref(), binding.as_ref(), orf.as_ref(), &vcfg);
             let cnv = call_cnv_and_purity_full(
                 &idx,
@@ -504,7 +562,17 @@ fn run() -> Result<()> {
                 ann.as_ref(),
                 binding.as_ref(),
             );
-            let tmb = compute_tmb(&idx, &profile, None, &variants, eff_min_dp.max(10), 10);
+            let has_gnomad_filter = ann.as_ref().is_some_and(|a| !a.gnomad_snps().is_empty());
+            let tmb = if calling_mode == CallingMode::Germline {
+                TmbReport::germline_not_applicable(&idx, &profile, eff_min_dp.max(10))
+            } else if !has_gnomad_filter {
+                eprintln!(
+                    "[spurfowl profile] NOTE: tumor-only TMB omitted (NA) without -d .sann gnomAD germline filtering."
+                );
+                TmbReport::germline_not_applicable(&idx, &profile, eff_min_dp.max(10))
+            } else {
+                compute_tmb(&idx, &profile, None, &variants, eff_min_dp.max(10), 10)
+            };
             let msi = compute_msi(&idx, &profile.msi_counts, None, 15);
             let cap_qc = compute_capture_qc(&idx, &profile, &variants);
             let contam = estimate_contamination(&profile, ann.as_ref(), binding.as_ref());
@@ -560,12 +628,22 @@ fn run() -> Result<()> {
             let mut qf = BufWriter::new(File::create(&qc_path)?);
             writeln!(
                 qf,
-                "Sample\tMode\tTotal_Fragments\tMapped_Pct\tOn_Target_Pct\tOff_Target_Decoy_Pct\tDuplicate_Pct\tAdapter_Trimmed_Pct\tPolyG_Trimmed_Pct\tMean_Depth\tMedian_Depth\tPct_10x\tPct_20x\tPct_50x\tPct_100x\tFold80\tInsert_Mean\tInsert_Median\tAT_Dropout\tGC_Dropout\tTi_Tv\tPASS_Variants\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb\tCallable_Mb\tMSI_Score_Pct\tMSI_Status\tEst_Purity\tEst_Ploidy\tContam_Alpha\tContam_Status\tInferred_Sex\tChrX_Ratio\tChrY_Ratio\tFP_Status\tFP_TopMatch"
+                "Sample\tMode\tTotal_Fragments\tMapped_Pct\tOn_Target_Pct\tOff_Target_Decoy_Pct\tDuplicate_Pct\tAdapter_Trimmed_Pct\tPolyG_Trimmed_Pct\tMean_Depth\tMedian_Depth\tPct_10x\tPct_20x\tPct_50x\tPct_100x\tFold80\tInsert_Mean\tInsert_Median\tAT_Dropout\tGC_Dropout\tTi_Tv\tPASS_Variants\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb\tCallable_Mb\tMSI_Score_Pct\tMSI_Status\tEst_Purity\tEst_Ploidy\tContam_Alpha\tContam_Status\tInferred_Sex\tChrX_Ratio\tChrY_Ratio\tFP_Status\tFP_TopMatch\tArena_Evicted_Tiles\tArena_Dropped_Reads"
             )?;
             let n_pass = variants.iter().filter(|v| v.is_pass()).count();
+            let tmb_all_s = if tmb.applicable {
+                format!("{:.2}", tmb.tmb_all_per_mb)
+            } else {
+                "NA".to_owned()
+            };
+            let tmb_ns_s = if tmb.applicable {
+                format!("{:.2}", tmb.tmb_nonsyn_per_mb)
+            } else {
+                "NA".to_owned()
+            };
             writeln!(
                 qf,
-                "{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.3}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}",
+                "{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{:.4}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}",
                 sname,
                 calling_mode.as_str(),
                 cap_qc.total_fragments,
@@ -588,8 +666,8 @@ fn run() -> Result<()> {
                 cap_qc.gc_dropout,
                 cap_qc.ti_tv_ratio,
                 n_pass,
-                tmb.tmb_all_per_mb,
-                tmb.tmb_nonsyn_per_mb,
+                tmb_all_s,
+                tmb_ns_s,
                 tmb.callable_mb,
                 msi.msi_score_pct,
                 msi.status,
@@ -601,12 +679,14 @@ fn run() -> Result<()> {
                 sex.chrx_auto_ratio,
                 sex.chry_auto_ratio,
                 fp_status,
-                fp_top
+                fp_top,
+                profile.qc.arena_evicted_tiles,
+                profile.qc.arena_dropped_reads
             )?;
             qf.flush()?;
 
             eprintln!(
-                "[spurfowl profile] {} finished in {:.2}s | fragments={} mapped={:.1}% dup={:.1}% mean_dp={:.1}x PASS_vars={} TMB={:.2}/Mb MSI={} purity={:.2} ploidy={:.2} sex={}",
+                "[spurfowl profile] {} finished in {:.2}s | fragments={} mapped={:.1}% dup={:.1}% mean_dp={:.1}x PASS_vars={} TMB={} MSI={} purity={:.2} ploidy={:.2} sex={}",
                 sname,
                 t0.elapsed().as_secs_f64(),
                 cap_qc.total_fragments,
@@ -614,7 +694,7 @@ fn run() -> Result<()> {
                 cap_qc.duplicate_pct,
                 cap_qc.mean_target_depth,
                 n_pass,
-                tmb.tmb_nonsyn_per_mb,
+                if tmb.applicable { format!("{:.2}/Mb", tmb.tmb_nonsyn_per_mb) } else { "NA".to_owned() },
                 msi.status,
                 cnv.estimated_purity,
                 cnv.estimated_ploidy,
@@ -645,23 +725,38 @@ fn run() -> Result<()> {
             min_dp,
             min_alt,
             min_vaf,
+            max_arena_mb,
+            force_sann,
+            chunk_size,
         } => {
             let t0 = Instant::now();
+            validate_vaf(min_vaf)?;
             let umi = UmiMode::parse(&umi_mode)
                 .ok_or_else(|| SpurfowlError::Config(format!("invalid --umi-mode: {umi_mode}")))?;
+            if let Some(ref p) = gtf {
+                File::open(p).map_err(|e| SpurfowlError::io_path(p, e))?;
+            }
             let idx = MmapIndex::open(&index)?;
             let ann = match db {
                 Some(ref p) => Some(MmapAnn::open(p)?),
                 None => None,
             };
-            let binding = ann.as_ref().map(|a| bind_sann_to_sidx(a, &idx));
+            let binding = match (db.as_ref(), ann.as_ref()) {
+                (Some(p), Some(a)) => {
+                    let b = bind_sann_to_sidx(a, &idx);
+                    verify_sann_binding(p, a, &b, force_sann)?;
+                    Some(b)
+                }
+                _ => None,
+            };
+            let max_arena_bytes = max_arena_mb.max(1).saturating_mul(1024 * 1024);
 
             let mut tumor_prof = if let Some(ref tp) = tumor_profile {
                 let (p, meta) = read_sprof_with_meta(tp, &idx)?;
                 check_sprof_sann_compat("tumor", tp, meta, ann.as_ref());
                 p
             } else if let Some(tr1) = tumor_r1 {
-                let t_cfg = ProfileConfig {
+                let mut t_cfg = ProfileConfig {
                     r1: tr1,
                     r2: tumor_r2,
                     interleaved: tumor_interleaved,
@@ -672,8 +767,12 @@ fn run() -> Result<()> {
                     min_mapq: min_mapq.min(10),
                     keep_singletons: min_alt <= 1,
                     collect_active_haplotypes: true,
+                    max_arena_bytes,
                     ..ProfileConfig::default()
                 };
+                if let Some(cs) = chunk_size {
+                    t_cfg.chunk_size = cs.max(1);
+                }
                 run_single_pass_profile(&idx, ann.as_ref(), binding.as_ref(), &t_cfg)?
             } else {
                 return Err(SpurfowlError::Config(
@@ -717,16 +816,23 @@ fn run() -> Result<()> {
                 };
                 cand_vcfg.min_alt = min_alt.max(3);
                 let cand_calls = call_variants(&idx, &tumor_prof, ann.as_ref(), binding.as_ref(), None, &cand_vcfg);
-                let mut cand_targets: rustc_hash::FxHashMap<u32, Vec<u32>> = rustc_hash::FxHashMap::default();
+                let mut all_cand_locs: Vec<(u32, u32)> = Vec::new();
                 for c in &cand_calls {
                     if c.is_pass() && c.var_type != "SNV" {
                         if let Some(tid) = idx.find_target_at(c.chrom_id, c.pos) {
                             let t = &idx.targets()[tid as usize];
-                            cand_targets
-                                .entry(tid)
-                                .or_default()
-                                .push(c.pos.saturating_sub(t.padded_start));
+                            all_cand_locs.push((tid, c.pos.saturating_sub(t.padded_start)));
                         }
+                    }
+                }
+                // On whole-exome runs (>2,500 passing tumor non-SNV candidates), restrict forced
+                // matched-normal Pair-HMM verification probes to core exons + ±25 bp splice flanks
+                // so thousands of deep-intronic germline indels never saturate the Normal arena.
+                let restrict_core_probes = all_cand_locs.len() > 2_500;
+                let mut cand_targets: rustc_hash::FxHashMap<u32, Vec<u32>> = rustc_hash::FxHashMap::default();
+                for (tid, local) in all_cand_locs {
+                    if !restrict_core_probes || idx.is_core_within_flank(tid, local, 25) {
+                        cand_targets.entry(tid).or_default().push(local);
                     }
                 }
                 let mut raw_probes = if !tumor_prof.active_haplotypes.is_empty() {
@@ -745,18 +851,22 @@ fn run() -> Result<()> {
                 Vec::new()
             };
 
+            let normal_probe_verified = normal_r1.is_some();
             let normal_prof = if let Some(ref np) = normal_profile {
                 let (p, meta) = read_sprof_with_meta(np, &idx)?;
                 check_sprof_sann_compat("normal", np, meta, ann.as_ref());
+                eprintln!(
+                    "[spurfowl somatic] NOTE: --normal-profile skips matched-normal Pair-HMM tumor-haplotype re-scoring (raw normal FASTQs required for full somatic indel probe verification)."
+                );
                 if !meta.kept_singletons() {
                     eprintln!(
-                        "[spurfowl somatic] WARNING: normal checkpoint {} was built without --keep-singletons; 1-read normal ALT artifacts cannot be vetted. Re-run `spurfowl profile --keep-singletons --emit-profile ...` for exact FASTQ parity.",
+                        "[spurfowl somatic] WARNING: normal checkpoint {} was built without --keep-singletons; 1-read normal ALT artifacts cannot be vetted. Re-run `spurfowl profile --keep-singletons --emit-profile ...` for SNV parity.",
                         np.display()
                     );
                 }
                 p
             } else if let Some(nr1) = normal_r1 {
-                let n_cfg = ProfileConfig {
+                let mut n_cfg = ProfileConfig {
                     r1: nr1,
                     r2: normal_r2,
                     interleaved: normal_interleaved,
@@ -767,8 +877,12 @@ fn run() -> Result<()> {
                     min_mapq: min_mapq.min(10),
                     retain_singleton_keys: Some(retain_keys),
                     forced_haplotypes,
+                    max_arena_bytes,
                     ..ProfileConfig::default()
                 };
+                if let Some(cs) = chunk_size {
+                    n_cfg.chunk_size = cs.max(1);
+                }
                 run_single_pass_profile(&idx, ann.as_ref(), binding.as_ref(), &n_cfg)?
             } else {
                 return Err(SpurfowlError::Config(
@@ -829,11 +943,11 @@ fn run() -> Result<()> {
             let mut qf = BufWriter::new(File::create(append_suffix(&out, ".somatic.qc.tsv"))?);
             writeln!(
                 qf,
-                "Tumor\tNormal\tSwap_QC\tKinship_Concordance\tTumor_Mean_DP\tNormal_Mean_DP\tSomatic_PASS\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb\tCallable_Mb\tMSI_Score_Pct\tMSI_Status\tEst_Purity\tEst_Ploidy\tTumor_Contam\tNormal_Contam\tTumor_Sex\tNormal_Sex"
+                "Tumor\tNormal\tSwap_QC\tKinship_Concordance\tTumor_Mean_DP\tNormal_Mean_DP\tSomatic_PASS\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb\tCallable_Mb\tMSI_Score_Pct\tMSI_Status\tEst_Purity\tEst_Ploidy\tTumor_Contam\tNormal_Contam\tTumor_Sex\tNormal_Sex\tNormal_Probe_Verified\tTumor_Arena_Evicted\tTumor_Arena_Dropped\tNormal_Arena_Evicted\tNormal_Arena_Dropped"
             )?;
             writeln!(
                 qf,
-                "{}\t{}\t{}\t{:.4}\t{:.2}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{}\t{}",
+                "{}\t{}\t{}\t{:.4}\t{:.2}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 rep.tumor_name,
                 rep.normal_name,
                 rep.kinship.relationship,
@@ -851,7 +965,12 @@ fn run() -> Result<()> {
                 rep.tumor_contam.estimated_alpha,
                 rep.normal_contam.estimated_alpha,
                 rep.tumor_sex.inferred_sex,
-                rep.normal_sex.inferred_sex
+                rep.normal_sex.inferred_sex,
+                normal_probe_verified,
+                tumor_prof.qc.arena_evicted_tiles,
+                tumor_prof.qc.arena_dropped_reads,
+                normal_prof.qc.arena_evicted_tiles,
+                normal_prof.qc.arena_dropped_reads
             )?;
             qf.flush()?;
 
@@ -878,17 +997,32 @@ fn run() -> Result<()> {
             mode,
             no_dedup,
             no_adapter_trim,
+            max_arena_mb,
+            force_sann,
         } => {
             let t0 = Instant::now();
             std::fs::create_dir_all(&out)?;
             let calling_mode = CallingMode::parse(&mode)
                 .ok_or_else(|| SpurfowlError::Config(format!("invalid --mode: {mode}")))?;
+            if calling_mode == CallingMode::PairedSomatic {
+                return Err(SpurfowlError::Config(
+                    "--mode paired is only valid for `spurfowl somatic` (use `germline` or `somatic` in `cohort-qc`)".into(),
+                ));
+            }
             let idx = MmapIndex::open(&index)?;
             let ann = match db {
                 Some(ref p) => Some(MmapAnn::open(p)?),
                 None => None,
             };
-            let binding = ann.as_ref().map(|a| bind_sann_to_sidx(a, &idx));
+            let binding = match (db.as_ref(), ann.as_ref()) {
+                (Some(p), Some(a)) => {
+                    let b = bind_sann_to_sidx(a, &idx);
+                    verify_sann_binding(p, a, &b, force_sann)?;
+                    Some(b)
+                }
+                _ => None,
+            };
+            let max_arena_bytes = max_arena_mb.max(1).saturating_mul(1024 * 1024);
             // cohort-qc summary metrics (depth, PASS count, contam, sex, MSI, kinship, PoN) do not
             // require ORF annotation; skip eager OrfAnnotator loading to keep cohort RSS flat!
             let _ = gtf;
@@ -943,14 +1077,12 @@ fn run() -> Result<()> {
                         r2,
                         dedup: !no_dedup,
                         adapter_trim: !no_adapter_trim,
+                        max_arena_bytes,
                         ..ProfileConfig::default()
                     };
                     run_single_pass_profile(&idx, ann.as_ref(), binding.as_ref(), &pcfg)?
                 };
-                let vcfg = VariantCallConfig {
-                    mode: calling_mode,
-                    ..VariantCallConfig::default()
-                };
+                let vcfg = VariantCallConfig::for_mode(calling_mode);
                 let vars = call_variants(&idx, &prof, ann.as_ref(), binding.as_ref(), orf.as_ref(), &vcfg);
                 let qc = compute_capture_qc(&idx, &prof, &vars);
                 let contam = estimate_contamination(&prof, ann.as_ref(), binding.as_ref());
@@ -1032,6 +1164,62 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+fn validate_vaf(min_vaf: f64) -> Result<()> {
+    if !min_vaf.is_finite() || !(0.0..=1.0).contains(&min_vaf) {
+        return Err(SpurfowlError::Config(format!(
+            "--min-vaf must be a finite number in [0.0, 1.0], got {min_vaf}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_sann_binding(
+    db_path: &Path,
+    ann: &MmapAnn,
+    binding: &SannBinding,
+    force_sann: bool,
+) -> Result<()> {
+    let any_bound = binding.sidx_to_ann.iter().any(Option::is_some);
+    if !ann.chroms().is_empty() && !any_bound {
+        if force_sann {
+            eprintln!(
+                "[spurfowl] WARNING: --force-sann set; 0 chromosomes bound between {} and .sidx",
+                db_path.display()
+            );
+            return Ok(());
+        }
+        return Err(SpurfowlError::Mismatch(format!(
+            ".sann database {} shares 0 chromosomes with .sidx (genome build mismatch?); pass --force-sann to override",
+            db_path.display()
+        )));
+    }
+    let failed_ref_check = (binding.ref_checked >= 20
+        && binding.ref_mismatches.saturating_mul(100) > binding.ref_checked)
+        || (binding.ref_checked >= 5
+            && binding.ref_mismatches.saturating_mul(10) > binding.ref_checked);
+    if failed_ref_check {
+        let pct = 100.0 * binding.ref_mismatches as f64 / binding.ref_checked as f64;
+        if force_sann {
+            eprintln!(
+                "[spurfowl] WARNING: --force-sann set; {} has {}/{} ({:.2}%) REF mismatches against .sidx",
+                db_path.display(),
+                binding.ref_mismatches,
+                binding.ref_checked,
+                pct
+            );
+            return Ok(());
+        }
+        return Err(SpurfowlError::Mismatch(format!(
+            ".sann database {} failed REF compatibility check against .sidx ({}/{} = {:.2}% mismatches; GRCh37 vs GRCh38 mismatch?); pass --force-sann to override",
+            db_path.display(),
+            binding.ref_mismatches,
+            binding.ref_checked,
+            pct
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1065,10 +1253,26 @@ fn append_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn resolve_manifest_path(manifest_dir: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() || p.exists() {
+        p
+    } else {
+        let joined = manifest_dir.join(&p);
+        if joined.exists() {
+            joined
+        } else {
+            p
+        }
+    }
+}
+
 fn parse_cohort_manifest(path: &Path) -> Result<Vec<(String, PathBuf, Option<PathBuf>)>> {
-    let f = File::open(path)?;
+    let f = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
+    let manifest_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let r = BufReader::new(f);
     let mut out = Vec::new();
+    let mut seen_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     let mut seen_data_or_hdr = false;
     for line_res in r.lines() {
         let line = line_res?;
@@ -1090,13 +1294,21 @@ fn parse_cohort_manifest(path: &Path) -> Result<Vec<(String, PathBuf, Option<Pat
         if cols.len() < 2 {
             return Err(SpurfowlError::Parse(format!("invalid cohort manifest line: {s}")));
         }
+        let sname = cols[0].trim().to_owned();
+        if !seen_names.insert(sname.clone()) {
+            return Err(SpurfowlError::Parse(format!(
+                "duplicate sample name '{sname}' in cohort manifest {}",
+                path.display()
+            )));
+        }
+        let r1 = resolve_manifest_path(manifest_dir, cols[1].trim());
         let r2 = cols
             .get(2)
             .copied()
             .map(str::trim)
             .filter(|v| !v.is_empty() && *v != "." && *v != "-")
-            .map(PathBuf::from);
-        out.push((cols[0].trim().to_owned(), PathBuf::from(cols[1].trim()), r2));
+            .map(|v| resolve_manifest_path(manifest_dir, v));
+        out.push((sname, r1, r2));
     }
     if out.is_empty() {
         return Err(SpurfowlError::Parse("cohort manifest contains no samples".into()));

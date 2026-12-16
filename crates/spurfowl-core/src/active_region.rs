@@ -17,7 +17,7 @@
 
 use crate::align::{CigarOp, ReadAlignment};
 use crate::index::MmapIndex;
-use crate::seq::{base_to_2bit, decode_base_2bit, get_2bit_ascii, pack_2bit_append, unpack_2bit};
+use crate::seq::{base_to_2bit, decode_base_2bit, pack_2bit_append, unpack_2bit};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -121,6 +121,8 @@ pub struct ActiveTileBuffer {
     pub event_reads: u32,
     pub ref_reads_stored: u32,
     pub total_tile_reads: u32,
+    /// `true` if at least one event on this tile lies in an unpadded core target or `±25 bp` splice flank.
+    pub is_core_or_splice: bool,
     pub reads: Vec<CompactReadMeta>,
     pub arena: Vec<u8>,
     pub cigar_hints: FxHashMap<CigarIndelHint, u32>,
@@ -232,14 +234,12 @@ pub fn synthesize_probes_from_assembled(
         if del_end > win_len {
             continue;
         }
+        let mut ref_win = Vec::with_capacity(win_len);
+        idx.unpack_target_slice(av.target_id, win_s, win_len, &mut ref_win);
         let mut alt_hap = Vec::with_capacity(win_len + av.alt_allele.len());
-        for off in win_s..win_s + rel as u32 {
-            alt_hap.push(get_2bit_ascii(idx.target_seq_2bit(), t.seq_offset + off as u64));
-        }
+        alt_hap.extend_from_slice(&ref_win[..rel]);
         alt_hap.extend_from_slice(&av.alt_allele);
-        for off in (win_s + del_end as u32)..win_e {
-            alt_hap.push(get_2bit_ascii(idx.target_seq_2bit(), t.seq_offset + off as u64));
-        }
+        alt_hap.extend_from_slice(&ref_win[del_end..]);
         probes.push(TumorHaplotypeProbe {
             target_id: av.target_id,
             win_s,
@@ -255,21 +255,61 @@ pub fn synthesize_probes_from_assembled(
 }
 
 /// Collection of triggered active tiles across all targets during streaming.
-#[derive(Default)]
 pub struct ActiveRegionCollector {
     pub tiles: FxHashMap<(u32, u32), ActiveTileBuffer>,
     pub target_arena_bytes: FxHashMap<u32, usize>,
     pub total_arena_bytes: usize,
+    /// Configurable hard ceiling on global active-region arena bytes (default `MAX_GLOBAL_ARENA_BYTES`).
+    pub max_global_bytes: usize,
+    /// Number of cold tiles deterministically evicted to relieve arena pressure.
+    pub arena_evicted_tiles: u64,
+    /// Number of event/forced reads dropped because the global arena remained saturated even after eviction.
+    pub arena_dropped_reads: u64,
     /// Optional forced `(target_id, tile_idx)` set populated from Tumor haplotype probes in
     /// `spurfowl somatic` so Matched Normal buffers reads even when linear alignment shows 0 indels.
     pub forced_tiles: FxHashSet<(u32, u32)>,
+    /// Per-target starting bit offset into `active_tile_bitmap` (`len == num_targets + 1` when
+    /// constructed with an index, empty otherwise).
+    tile_bit_offsets: Vec<u32>,
+    /// Compact 1-bit-per-tile (~71 KB on human WES) monotonic presence bitmap for `tiles ∪ forced_tiles`,
+    /// allowing `record_supporting_ref_read` to skip ~90% of HashMap lookups on clean reads.
+    active_tile_bitmap: Vec<u8>,
     /// Deterministic throttle counter preventing repeated full-map eviction scans when genuinely saturated.
     eviction_cooldown: u32,
+    /// Sticky flag flipped once deep-intronic padding tiles have been evicted under arena pressure,
+    /// reserving the global arena exclusively for core/splice-flank and forced verification tiles.
+    intronic_deprioritized: bool,
+}
+
+impl Default for ActiveRegionCollector {
+    fn default() -> Self {
+        Self {
+            tiles: FxHashMap::default(),
+            target_arena_bytes: FxHashMap::default(),
+            total_arena_bytes: 0,
+            max_global_bytes: MAX_GLOBAL_ARENA_BYTES,
+            arena_evicted_tiles: 0,
+            arena_dropped_reads: 0,
+            forced_tiles: FxHashSet::default(),
+            tile_bit_offsets: Vec::new(),
+            active_tile_bitmap: Vec::new(),
+            eviction_cooldown: 0,
+            intronic_deprioritized: false,
+        }
+    }
 }
 
 impl ActiveRegionCollector {
     /// Create a collector pre-seeded with forced tiles overlapping `probes`.
     pub fn with_forced_probes(probes: &[TumorHaplotypeProbe]) -> Self {
+        Self::with_forced_probes_and_limit(probes, MAX_GLOBAL_ARENA_BYTES)
+    }
+
+    /// Create a collector with forced tiles and an explicit global arena byte ceiling.
+    pub fn with_forced_probes_and_limit(
+        probes: &[TumorHaplotypeProbe],
+        max_global_bytes: usize,
+    ) -> Self {
         let mut forced_tiles = FxHashSet::default();
         for p in probes {
             if p.win_e > p.win_s {
@@ -282,8 +322,81 @@ impl ActiveRegionCollector {
         }
         Self {
             forced_tiles,
+            max_global_bytes: max_global_bytes.max(1024 * 1024),
             ..Self::default()
         }
+    }
+
+    /// Create a collector with a compact L1/L2-resident `active_tile_bitmap` sized to `idx`,
+    /// forced tiles overlapping `probes`, and an explicit global arena byte ceiling.
+    pub fn with_index_forced_probes_and_limit(
+        idx: &MmapIndex,
+        probes: &[TumorHaplotypeProbe],
+        max_global_bytes: usize,
+    ) -> Self {
+        let mut col = Self::with_forced_probes_and_limit(probes, max_global_bytes);
+        let targets = idx.targets();
+        let mut offsets = Vec::with_capacity(targets.len() + 1);
+        let mut total_bits = 0u32;
+        for t in targets {
+            offsets.push(total_bits);
+            let n_tiles = (t.seq_len / ACTIVE_TILE_BP).saturating_add(1);
+            total_bits = total_bits.saturating_add(n_tiles);
+        }
+        offsets.push(total_bits);
+        let mut bitmap = vec![0u8; (total_bits as usize).div_ceil(8)];
+        for &(tid, tidx) in &col.forced_tiles {
+            let tu = tid as usize;
+            if tu + 1 < offsets.len() {
+                let b = offsets[tu] as usize + tidx as usize;
+                if b < offsets[tu + 1] as usize {
+                    bitmap[b >> 3] |= 1u8 << (b & 7);
+                }
+            }
+        }
+        col.tile_bit_offsets = offsets;
+        col.active_tile_bitmap = bitmap;
+        col
+    }
+
+    #[inline]
+    fn tile_bit_idx(&self, target_id: u32, tile_idx: u32) -> Option<usize> {
+        let tid = target_id as usize;
+        if tid + 1 >= self.tile_bit_offsets.len() {
+            return None;
+        }
+        let base = self.tile_bit_offsets[tid] as usize;
+        let next = self.tile_bit_offsets[tid + 1] as usize;
+        let b = base + tile_idx as usize;
+        if b < next { Some(b) } else { None }
+    }
+
+    #[inline]
+    fn mark_tile_active(&mut self, target_id: u32, tile_idx: u32) {
+        if let Some(b) = self.tile_bit_idx(target_id, tile_idx) {
+            self.active_tile_bitmap[b >> 3] |= 1u8 << (b & 7);
+        }
+    }
+
+    #[inline]
+    fn is_tile_potentially_active(&self, target_id: u32, tile_idx: u32) -> bool {
+        match self.tile_bit_idx(target_id, tile_idx) {
+            Some(b) => ((self.active_tile_bitmap[b >> 3] >> (b & 7)) & 1) != 0,
+            None => true,
+        }
+    }
+
+    /// Fast O(1) check whether any active/forced tile overlaps `[local_start, local_start + ref_len)`.
+    #[inline]
+    pub fn may_need_supporting_ref_read(&self, target_id: u32, local_start: u32, ref_len: u32) -> bool {
+        let t_start = local_start / ACTIVE_TILE_BP;
+        let t_end = (local_start + ref_len.saturating_sub(1)) / ACTIVE_TILE_BP;
+        for tile_idx in t_start..=t_end {
+            if self.is_tile_potentially_active(target_id, tile_idx) {
+                return true;
+            }
+        }
+        false
     }
 
     fn evict_matching(&mut self, pred: impl Fn(&ActiveTileBuffer) -> bool) {
@@ -299,6 +412,7 @@ impl ActiveRegionCollector {
                 buf.arena.shrink_to_fit();
                 buf.ref_reads_stored = 0;
                 self.total_arena_bytes = self.total_arena_bytes.saturating_sub(freed);
+                self.arena_evicted_tiles += 1;
                 if let Some(tb) = self.target_arena_bytes.get_mut(&tid) {
                     *tb = tb.saturating_sub(freed);
                 }
@@ -306,12 +420,22 @@ impl ActiveRegionCollector {
         }
     }
 
-    /// Deterministically reclaim arena memory from cold/singleton tiles when `total_arena_bytes`
-    /// reaches `max_global_bytes`, preserving `event_reads`, `total_tile_reads`, and `cigar_hints`
-    /// while freeing read payloads so ultra-deep (`150-300x`) WES never starves later active tiles.
+    /// Deterministically reclaim arena memory from deep-intronic padding and cold/singleton tiles
+    /// when `total_arena_bytes` approaches `max_global_bytes`, preserving `event_reads`,
+    /// `total_tile_reads`, and `cigar_hints` while freeing read payloads so wide/ultra-deep
+    /// (`150-300x`) WES never starves core coding or canonical splice-flank active tiles.
     /// Every pass evicts all tiles matching a pure predicate, so eviction is 100% order-independent
     /// and bitwise-deterministic across `-t 1 == -t 4 == -t 8`.
     pub(crate) fn maybe_evict_cold_tiles(&mut self, max_global_bytes: usize) {
+        // Proactive tier: once arena reaches >=75% full, reclaim all deep-intronic padding tiles
+        // (`!is_core_or_splice`) first so core exons and ±25 bp splice flanks keep full headroom.
+        if !self.intronic_deprioritized && self.total_arena_bytes * 100 >= max_global_bytes * 75 {
+            self.evict_matching(|b| !b.is_core_or_splice);
+            self.intronic_deprioritized = true;
+            if self.total_arena_bytes < max_global_bytes {
+                return;
+            }
+        }
         if self.total_arena_bytes < max_global_bytes {
             return;
         }
@@ -320,15 +444,30 @@ impl ActiveRegionCollector {
             return;
         }
 
-        // Pass 1: Evict 1-read singleton noise tiles (cannot assemble variants).
-        self.evict_matching(|b| b.event_reads <= 1);
-        // Pass 2: If still >=85% full, evict <=2-event noise tiles at deep coverage (<=2.5% event rate).
-        if self.total_arena_bytes * 100 >= max_global_bytes * 85 {
-            self.evict_matching(|b| b.event_reads <= 2 && b.total_tile_reads >= 80);
+        // Pass 1: Evict any remaining non-core deep-intronic padding tiles.
+        self.evict_matching(|b| !b.is_core_or_splice);
+        // Pass 2: If still >=80% full, evict 1-read singleton noise tiles (cannot assemble variants).
+        if self.total_arena_bytes * 100 >= max_global_bytes * 80 {
+            self.evict_matching(|b| b.event_reads <= 1);
         }
-        // Pass 3: If still >=90% full, evict <=3-event noise tiles at ultra-deep coverage (<=2.0% event rate).
+        // Pass 3: If still >=85% full, evict <2.0% event-rate noise tiles at deep coverage.
+        if self.total_arena_bytes * 100 >= max_global_bytes * 85 {
+            self.evict_matching(|b| {
+                (b.event_reads <= 2 && b.total_tile_reads >= 80)
+                    || (b.total_tile_reads >= 60 && b.event_reads.saturating_mul(50) < b.total_tile_reads)
+            });
+        }
+        // Pass 4: If still >=90% full, evict <3.3% event-rate noise tiles at deep coverage.
         if self.total_arena_bytes * 100 >= max_global_bytes * 90 {
-            self.evict_matching(|b| b.event_reads <= 3 && b.total_tile_reads >= 150);
+            self.evict_matching(|b| {
+                b.total_tile_reads >= 100 && b.event_reads.saturating_mul(30) < b.total_tile_reads
+            });
+        }
+        // Pass 5: If still >=92% full on ultra-deep (>=150x) WES, evict <5.0% noise tiles.
+        if self.total_arena_bytes * 100 >= max_global_bytes * 92 {
+            self.evict_matching(|b| {
+                b.total_tile_reads >= 150 && b.event_reads.saturating_mul(20) < b.total_tile_reads
+            });
         }
 
         // If we reclaimed little memory, wait EVICTION_COOLDOWN_WRITES blocked writes before scanning again.
@@ -362,9 +501,20 @@ fn is_adapter_or_polyg_clip(tail: &[u8]) -> bool {
     false
 }
 
+/// Returns `true` if a soft-clipped tail has mean Phred >= 20 (rejecting low-quality 3' sequencing
+/// tails while preserving genuine high-BQ ITDs, large deletions, and structural breakpoints).
+#[inline]
+fn is_high_qual_clip_tail(qual_tail: &[u8]) -> bool {
+    if qual_tail.is_empty() {
+        return false;
+    }
+    let q_sum: usize = qual_tail.iter().map(|&q| q.saturating_sub(33) as usize).sum();
+    q_sum >= qual_tail.len() * 20
+}
+
 impl ActiveRegionCollector {
     /// Record an aligned read that carries an indel, interior soft-clip, or clustered mismatch,
-    /// keying by the actual **event coordinate** so reads spanning tile boundaries are never lost.
+    /// treating all events as core-priority.
     #[allow(clippy::too_many_arguments)]
     pub fn record_event_read(
         &mut self,
@@ -377,15 +527,63 @@ impl ActiveRegionCollector {
         is_paired: bool,
         clustered_mm_local: Option<u32>,
     ) {
+        self.record_event_read_prioritized(
+            frag_id,
+            target_len,
+            aln,
+            seq_fwd_ref,
+            qual_fwd_ref,
+            is_f1r2,
+            is_paired,
+            clustered_mm_local,
+            |_| true,
+        );
+    }
+
+    /// Record an aligned read that carries an indel, interior soft-clip, or clustered mismatch,
+    /// keying by the actual **event coordinate** and prioritizing core exons + canonical splice
+    /// flanks (`is_core_at(event_pos)`) over deep-intronic padding under arena pressure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_event_read_prioritized(
+        &mut self,
+        frag_id: u32,
+        target_len: u32,
+        aln: &ReadAlignment,
+        seq_fwd_ref: &[u8],
+        qual_fwd_ref: &[u8],
+        is_f1r2: bool,
+        is_paired: bool,
+        clustered_mm_local: Option<u32>,
+        is_core_at: impl FnOnce(u32) -> bool,
+    ) {
+        // Low-MAPQ (<15) paralog/multimapper reads cannot pass variant MAPQ filters (>=35) and
+        // must not flood active-region assembly tiles (still preserve forced matched-normal tiles).
+        if aln.mapq < 15 {
+            if !self.forced_tiles.is_empty() {
+                self.record_supporting_ref_read(
+                    frag_id,
+                    aln,
+                    seq_fwd_ref,
+                    qual_fwd_ref,
+                    is_f1r2,
+                    is_paired,
+                );
+            }
+            return;
+        }
         let interior_left_clip = aln.left_clip >= 10
             && aln.local_start > 5
             && (aln.left_clip as usize) <= seq_fwd_ref.len()
-            && !is_adapter_or_polyg_clip(&seq_fwd_ref[..aln.left_clip as usize]);
+            && !is_adapter_or_polyg_clip(&seq_fwd_ref[..aln.left_clip as usize])
+            && is_high_qual_clip_tail(&qual_fwd_ref[..aln.left_clip as usize]);
         let interior_right_clip = aln.right_clip >= 10
             && (aln.local_start + aln.ref_len + 5) < target_len
             && (aln.right_clip as usize) <= seq_fwd_ref.len()
             && !is_adapter_or_polyg_clip(
                 &seq_fwd_ref[seq_fwd_ref.len() - aln.right_clip as usize..],
+            )
+            && is_high_qual_clip_tail(
+                &qual_fwd_ref[qual_fwd_ref.len() - aln.right_clip as usize..],
             );
         let has_interior_clip = interior_left_clip || interior_right_clip;
         if aln.indels == 0 && !has_interior_clip && clustered_mm_local.is_none() {
@@ -402,54 +600,98 @@ impl ActiveRegionCollector {
             return;
         }
 
-        // Determine primary event coordinate inside `target_id`
+        // Determine primary event coordinate inside `target_id`.
+        // Require CIGAR indels to be strictly interior (>=8 bp from both aligned ends of the read,
+        // excluding leading/trailing SoftClips) so terminal alignment artifacts (e.g., 3-5 bp inline
+        // duplex UMIs, adapter stubs, or SoftClip+tip-indel edge noise) never flood the arena.
         let mut event_pos = clustered_mm_local.unwrap_or(aln.local_start + aln.ref_len / 2);
+        let mut has_interior_indel = false;
         let mut extracted_hints: smallvec::SmallVec<[CigarIndelHint; 2]> = smallvec::SmallVec::new();
         if aln.indels > 0 {
             let mut r_off = aln.local_start;
             let mut q_off = 0usize;
+            let mut aln_q_off = 0usize;
+            let q_len = seq_fwd_ref.len();
+            let aln_q_len = q_len
+                .saturating_sub(aln.left_clip as usize)
+                .saturating_sub(aln.right_clip as usize);
             for &op in &aln.cigar {
                 match op {
                     CigarOp::SoftClip(n) => q_off += n as usize,
                     CigarOp::Match(n) => {
                         r_off += n as u32;
                         q_off += n as usize;
+                        aln_q_off += n as usize;
                     }
                     CigarOp::Ins(n) => {
                         let nu = n as usize;
-                        event_pos = r_off;
-                        if q_off + nu <= seq_fwd_ref.len() {
-                            extracted_hints.push(CigarIndelHint {
-                                local_pos: r_off,
-                                ref_del_len: 0,
-                                ins_seq: seq_fwd_ref[q_off..q_off + nu].to_vec(),
-                            });
+                        if aln_q_off >= 8 && aln_q_off + nu + 8 <= aln_q_len {
+                            has_interior_indel = true;
+                            event_pos = r_off;
+                            if q_off + nu <= q_len {
+                                extracted_hints.push(CigarIndelHint {
+                                    local_pos: r_off,
+                                    ref_del_len: 0,
+                                    ins_seq: seq_fwd_ref[q_off..q_off + nu].to_vec(),
+                                });
+                            }
                         }
                         q_off += nu;
+                        aln_q_off += nu;
                     }
                     CigarOp::Del(n) => {
-                        event_pos = r_off;
-                        extracted_hints.push(CigarIndelHint {
-                            local_pos: r_off,
-                            ref_del_len: n,
-                            ins_seq: Vec::new(),
-                        });
+                        if aln_q_off >= 8 && aln_q_off + 8 <= aln_q_len {
+                            has_interior_indel = true;
+                            event_pos = r_off;
+                            extracted_hints.push(CigarIndelHint {
+                                local_pos: r_off,
+                                ref_del_len: n,
+                                ins_seq: Vec::new(),
+                            });
+                        }
                         r_off += n as u32;
                     }
                 }
             }
-        } else if interior_left_clip {
-            event_pos = aln.local_start;
-        } else if interior_right_clip {
-            event_pos = aln.local_start + aln.ref_len;
+        }
+        if !has_interior_indel {
+            if interior_left_clip {
+                event_pos = aln.local_start;
+            } else if interior_right_clip {
+                event_pos = aln.local_start + aln.ref_len;
+            } else if clustered_mm_local.is_none() {
+                // Only terminal tip indels (<8 bp from read end) — treat as normal supporting read.
+                self.record_supporting_ref_read(
+                    frag_id,
+                    aln,
+                    seq_fwd_ref,
+                    qual_fwd_ref,
+                    is_f1r2,
+                    is_paired,
+                );
+                return;
+            }
         }
 
-        if self.total_arena_bytes >= MAX_GLOBAL_ARENA_BYTES {
-            self.maybe_evict_cold_tiles(MAX_GLOBAL_ARENA_BYTES);
+        if self.total_arena_bytes >= self.max_global_bytes
+            || (!self.intronic_deprioritized
+                && self.total_arena_bytes * 100 >= self.max_global_bytes * 75)
+        {
+            self.maybe_evict_cold_tiles(self.max_global_bytes);
         }
 
         let tile_idx = event_pos / ACTIVE_TILE_BP;
+        let is_forced = !self.forced_tiles.is_empty()
+            && self.forced_tiles.contains(&(aln.target_id, tile_idx));
+        let event_is_core = is_forced || is_core_at(event_pos);
+        let allow_intronic = !self.intronic_deprioritized
+            && self.total_arena_bytes * 100 < self.max_global_bytes * 65;
+
+        self.mark_tile_active(aln.target_id, tile_idx);
         let entry = self.tiles.entry((aln.target_id, tile_idx)).or_default();
+        if event_is_core {
+            entry.is_core_or_splice = true;
+        }
         entry.event_reads += 1;
         entry.total_tile_reads += 1;
 
@@ -461,11 +703,17 @@ impl ActiveRegionCollector {
             }
         }
 
+        let is_low_rate_noise = !is_forced
+            && self.total_arena_bytes * 100 >= self.max_global_bytes * 50
+            && entry.total_tile_reads >= 100
+            && entry.event_reads.saturating_mul(50) < entry.total_tile_reads;
+        let allow_payload = (entry.is_core_or_splice || allow_intronic) && !is_low_rate_noise;
         let tgt_bytes = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
         let event_stored = entry.reads.len() - entry.ref_reads_stored as usize;
-        if event_stored < MAX_EVENT_READS_PER_TILE
+        if allow_payload
+            && event_stored < MAX_EVENT_READS_PER_TILE
             && tgt_bytes < MAX_TARGET_ARENA_BYTES
-            && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+            && self.total_arena_bytes < self.max_global_bytes
         {
             let added = entry.push_read(
                 frag_id,
@@ -483,6 +731,12 @@ impl ActiveRegionCollector {
             );
             *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
             self.total_arena_bytes += added;
+        } else if allow_payload
+            && event_stored < MAX_EVENT_READS_PER_TILE
+            && tgt_bytes < MAX_TARGET_ARENA_BYTES
+            && self.total_arena_bytes >= self.max_global_bytes
+        {
+            self.arena_dropped_reads += 1;
         }
         // If forced tumor-probe tiles exist on this target, also buffer on any other overlapped forced tile!
         if !self.forced_tiles.is_empty() {
@@ -495,7 +749,7 @@ impl ActiveRegionCollector {
                     f_entry.total_tile_reads += 1;
                     if f_entry.reads.len() < MAX_FORCED_READS_PER_TILE
                         && tgt_b < MAX_TARGET_ARENA_BYTES
-                        && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+                        && self.total_arena_bytes < self.max_global_bytes
                     {
                         let added = f_entry.push_read(
                             frag_id,
@@ -514,6 +768,11 @@ impl ActiveRegionCollector {
                         f_entry.ref_reads_stored += 1;
                         *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
                         self.total_arena_bytes += added;
+                    } else if f_entry.reads.len() < MAX_FORCED_READS_PER_TILE
+                        && tgt_b < MAX_TARGET_ARENA_BYTES
+                        && self.total_arena_bytes >= self.max_global_bytes
+                    {
+                        self.arena_dropped_reads += 1;
                     }
                 }
             }
@@ -535,15 +794,25 @@ impl ActiveRegionCollector {
         let t_start = aln.local_start / ACTIVE_TILE_BP;
         let t_end = (aln.local_start + aln.ref_len.saturating_sub(1)) / ACTIVE_TILE_BP;
         for tile_idx in t_start..=t_end {
+            if !self.is_tile_potentially_active(aln.target_id, tile_idx) {
+                continue;
+            }
             let is_forced = !self.forced_tiles.is_empty()
                 && self.forced_tiles.contains(&(aln.target_id, tile_idx));
-            let tgt_bytes = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
             if is_forced {
+                if self.total_arena_bytes >= self.max_global_bytes
+                    || (!self.intronic_deprioritized
+                        && self.total_arena_bytes * 100 >= self.max_global_bytes * 75)
+                {
+                    self.maybe_evict_cold_tiles(self.max_global_bytes);
+                }
+                let tgt_bytes = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
                 let entry = self.tiles.entry((aln.target_id, tile_idx)).or_default();
+                entry.is_core_or_splice = true;
                 entry.total_tile_reads += 1;
-                if (entry.ref_reads_stored as usize) < MAX_FORCED_READS_PER_TILE
+                if entry.reads.len() < MAX_FORCED_READS_PER_TILE
                     && tgt_bytes < MAX_TARGET_ARENA_BYTES
-                    && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+                    && self.total_arena_bytes < self.max_global_bytes
                 {
                     let added = entry.push_read(
                         frag_id,
@@ -562,37 +831,50 @@ impl ActiveRegionCollector {
                     entry.ref_reads_stored += 1;
                     *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
                     self.total_arena_bytes += added;
+                } else if entry.reads.len() < MAX_FORCED_READS_PER_TILE
+                    && tgt_bytes < MAX_TARGET_ARENA_BYTES
+                    && self.total_arena_bytes >= self.max_global_bytes
+                {
+                    self.arena_dropped_reads += 1;
                 }
             } else if let Some(entry) = self.tiles.get_mut(&(aln.target_id, tile_idx)) {
                 entry.total_tile_reads += 1;
                 // Gate supporting REF-read buffering on genuine multi-read event support (>=3 events
-                // and either >=6 events or >=4% local event fraction) so 1-2 read sequencing noise
-                // on ultra-deep (150-300x) WES never floods the active-region arena with REF reads!
+                // and >=3.3% local event fraction) AND core/splice priority under arena pressure
+                // so deep-intronic/1%-noise tiles never flood the active-region arena!
+                let allow_intronic = !self.intronic_deprioritized
+                    && self.total_arena_bytes * 100 < self.max_global_bytes * 65;
+                let is_low_rate_noise = self.total_arena_bytes * 100 >= self.max_global_bytes * 50
+                    && entry.total_tile_reads >= 100
+                    && entry.event_reads.saturating_mul(50) < entry.total_tile_reads;
+                let allow_payload = (entry.is_core_or_splice || allow_intronic) && !is_low_rate_noise;
                 let ref_worthy = entry.event_reads >= 3
-                    && (entry.event_reads >= 6
-                        || entry.event_reads.saturating_mul(25) >= entry.total_tile_reads);
-                if ref_worthy
+                    && entry.event_reads.saturating_mul(30) >= entry.total_tile_reads;
+                if allow_payload
+                    && ref_worthy
                     && (entry.ref_reads_stored as usize) < MAX_REF_READS_PER_TILE
-                    && tgt_bytes < MAX_TARGET_ARENA_BYTES
-                    && self.total_arena_bytes < MAX_GLOBAL_ARENA_BYTES
+                    && self.total_arena_bytes < self.max_global_bytes
                 {
-                    let added = entry.push_read(
-                        frag_id,
-                        tile_idx.min(u16::MAX as u32) as u16,
-                        aln.local_start,
-                        seq_fwd_ref,
-                        qual_fwd_ref,
-                        aln.mapq,
-                        aln.is_rc,
-                        is_f1r2,
-                        is_paired,
-                        false,
-                        aln.left_clip,
-                        aln.right_clip,
-                    );
-                    entry.ref_reads_stored += 1;
-                    *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
-                    self.total_arena_bytes += added;
+                    let tgt_bytes = self.target_arena_bytes.get(&aln.target_id).copied().unwrap_or(0);
+                    if tgt_bytes < MAX_TARGET_ARENA_BYTES {
+                        let added = entry.push_read(
+                            frag_id,
+                            tile_idx.min(u16::MAX as u32) as u16,
+                            aln.local_start,
+                            seq_fwd_ref,
+                            qual_fwd_ref,
+                            aln.mapq,
+                            aln.is_rc,
+                            is_f1r2,
+                            is_paired,
+                            false,
+                            aln.left_clip,
+                            aln.right_clip,
+                        );
+                        entry.ref_reads_stored += 1;
+                        *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
+                        self.total_arena_bytes += added;
+                    }
                 }
             }
         }
@@ -620,7 +902,7 @@ pub struct AssembledVariant {
     pub is_itd: bool,
 }
 
-/// Reusable per-thread Pair-HMM DP scratch buffers + precomputed `[f64; 64]` linear & log LUTs.
+/// Reusable per-thread Pair-HMM DP scratch buffers + precomputed `[f64; 64]` / `[f32; 64]` LUTs.
 pub struct PairHmmScratch {
     cur_m: Vec<f64>,
     cur_i: Vec<f64>,
@@ -630,6 +912,8 @@ pub struct PairHmmScratch {
     prev_d: Vec<f64>,
     p_match: [f64; 64],
     p_mismatch: [f64; 64],
+    p_match_f32: [f32; 64],
+    p_mismatch_f32: [f32; 64],
     ln_match: [f64; 64],
 }
 
@@ -643,12 +927,16 @@ impl PairHmmScratch {
     pub fn new() -> Self {
         let mut p_match = [0.0f64; 64];
         let mut p_mismatch = [0.0f64; 64];
+        let mut p_match_f32 = [0.0f32; 64];
+        let mut p_mismatch_f32 = [0.0f32; 64];
         let mut ln_match = [0.0f64; 64];
         for q in 0..64usize {
             let qp = (q as u8).clamp(6, 42) as f64;
             let eps = 10f64.powf(-qp / 10.0);
             p_match[q] = 1.0 - eps;
             p_mismatch[q] = eps / 3.0;
+            p_match_f32[q] = (1.0 - eps) as f32;
+            p_mismatch_f32[q] = (eps / 3.0) as f32;
             ln_match[q] = (1.0 - eps).ln();
         }
         Self {
@@ -660,6 +948,8 @@ impl PairHmmScratch {
             prev_d: Vec::with_capacity(192),
             p_match,
             p_mismatch,
+            p_match_f32,
+            p_mismatch_f32,
             ln_match,
         }
     }
@@ -670,15 +960,13 @@ impl PairHmmScratch {
 fn left_align_cigar_hint_pos(idx: &MmapIndex, target_id: u32, h: &CigarIndelHint) -> u32 {
     let target = &idx.targets()[target_id as usize];
     let t_len = target.seq_len as usize;
-    let seq_2bit = idx.target_seq_2bit();
-    let seq_off = target.seq_offset;
 
     if h.ref_del_len > 0 && h.ins_seq.is_empty() {
         let mut r_s = (h.local_pos as usize).min(t_len);
         let mut r_e = (r_s + h.ref_del_len as usize).min(t_len);
         while r_s > 0 && r_e > r_s {
-            let prev = get_2bit_ascii(seq_2bit, seq_off + (r_s - 1) as u64);
-            let last = get_2bit_ascii(seq_2bit, seq_off + (r_e - 1) as u64);
+            let prev = idx.target_base(target_id, (r_s - 1) as u32);
+            let last = idx.target_base(target_id, (r_e - 1) as u32);
             if prev == last {
                 r_s -= 1;
                 r_e -= 1;
@@ -691,7 +979,7 @@ fn left_align_cigar_hint_pos(idx: &MmapIndex, target_id: u32, h: &CigarIndelHint
         let mut pos = (h.local_pos as usize).min(t_len);
         let mut ins = h.ins_seq.clone();
         while pos > 0 && !ins.is_empty() {
-            let prev = get_2bit_ascii(seq_2bit, seq_off + (pos - 1) as u64);
+            let prev = idx.target_base(target_id, (pos - 1) as u32);
             if prev == *ins.last().unwrap() {
                 pos -= 1;
                 let last = ins.pop().unwrap();
@@ -733,8 +1021,8 @@ pub fn assemble_all_active_regions_with_probes(
     Vec<TumorHaplotypeProbe>,
 ) {
     // 0. If matched-normal forced tumor-haplotype probes were supplied, unpack buffered Normal
-    //    reads overlapping each unique probe window `(target_id, win_s, win_e)` BEFORE consuming
-    //    `collector.tiles`.
+    //    reads overlapping each unique probe window `(target_id, win_s, win_e)` in parallel
+    //    BEFORE consuming `collector.tiles`.
     struct ProbeVerifyWork {
         target_id: u32,
         win_s: u32,
@@ -743,8 +1031,7 @@ pub fn assemble_all_active_regions_with_probes(
         reads: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)>,
         probe_haps: Vec<Vec<u8>>,
     }
-    let mut probe_work_items: Vec<ProbeVerifyWork> = Vec::new();
-    if !forced_probes.is_empty() {
+    let mut probe_work_items: Vec<ProbeVerifyWork> = if !forced_probes.is_empty() {
         let mut grouped: FxHashMap<(u32, u32, u32), Vec<Vec<u8>>> = FxHashMap::default();
         for p in forced_probes {
             grouped
@@ -752,129 +1039,164 @@ pub fn assemble_all_active_regions_with_probes(
                 .or_default()
                 .push(p.alt_hap.clone());
         }
-        let mut keys: Vec<(u32, u32, u32)> = grouped.keys().copied().collect();
-        keys.sort_unstable();
-        for (tid, win_s, win_e) in keys {
-            let mut probe_haps = grouped.remove(&(tid, win_s, win_e)).unwrap_or_default();
-            probe_haps.sort_unstable();
-            probe_haps.dedup();
-            if probe_haps.is_empty() || win_e <= win_s + 20 {
-                continue;
-            }
-            let t_s = win_s / ACTIVE_TILE_BP;
-            let t_e = win_e.saturating_sub(1) / ACTIVE_TILE_BP;
-            let mut tile_scales: FxHashMap<u16, (f64, f64)> = FxHashMap::default();
-            let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
-            let max_cap = 4 * MAX_FORCED_READS_PER_TILE;
-            for t_idx in t_s..=t_e {
-                if let Some(buf) = collector.tiles.get(&(tid, t_idx)) {
-                    let mut retained_ev = 0u32;
-                    let mut retained_rf = 0u32;
-                    for &m in &buf.reads {
-                        if unpacked.len() < max_cap {
-                            if m.is_event() {
-                                retained_ev += 1;
-                            } else {
-                                retained_rf += 1;
+        let grouped_vec: Vec<_> = grouped.into_iter().collect();
+        grouped_vec
+            .into_par_iter()
+            .filter_map(|((tid, win_s, win_e), mut probe_haps)| {
+                probe_haps.sort_unstable();
+                probe_haps.dedup();
+                if probe_haps.is_empty() || win_e <= win_s + 20 {
+                    return None;
+                }
+                let t_s = win_s / ACTIVE_TILE_BP;
+                let t_e = win_e.saturating_sub(1) / ACTIVE_TILE_BP;
+                let mut tile_scales: FxHashMap<u16, (f64, f64)> = FxHashMap::default();
+                let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
+                let max_cap = 4 * MAX_FORCED_READS_PER_TILE;
+                for t_idx in t_s..=t_e {
+                    if let Some(buf) = collector.tiles.get(&(tid, t_idx)) {
+                        let mut retained_ev = 0u32;
+                        let mut retained_rf = 0u32;
+                        for &m in &buf.reads {
+                            if unpacked.len() < max_cap {
+                                if m.is_event() {
+                                    retained_ev += 1;
+                                } else {
+                                    retained_rf += 1;
+                                }
+                                let (seq, qual) = m.unpack_seq_qual(&buf.arena);
+                                unpacked.push((seq, qual, m));
                             }
-                            let (seq, qual) = m.unpack_seq_qual(&buf.arena);
-                            unpacked.push((seq, qual, m));
+                        }
+                        // Only extrapolate subsampling scale when the tile actually buffered a
+                        // representative sample (>=32 events / >=24 refs) rather than being truncated
+                        // early by the global arena ceiling on deep (>=150x) WES!
+                        let ev_s = if retained_ev >= 32 && buf.event_reads > retained_ev {
+                            ((buf.event_reads as f64) / (retained_ev as f64)).min(3.0)
+                        } else {
+                            1.0
+                        };
+                        let seen_rf = buf.total_tile_reads.saturating_sub(buf.event_reads);
+                        let rf_s = if retained_rf >= 24 && seen_rf > retained_rf {
+                            ((seen_rf as f64) / (retained_rf as f64)).min(4.0)
+                        } else {
+                            1.0
+                        };
+                        tile_scales.insert(t_idx.min(u16::MAX as u32) as u16, (ev_s, rf_s));
+                    }
+                }
+                if unpacked.is_empty() {
+                    None
+                } else {
+                    Some(ProbeVerifyWork {
+                        target_id: tid,
+                        win_s,
+                        win_e,
+                        tile_scales,
+                        reads: unpacked,
+                        probe_haps,
+                    })
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Keep coordinate order `(target_id, win_s, win_e)` for Rayon's recursive slice-splitting:
+    // preserves L1/L2 locality on MmapIndex target pages and avoids concentrating heavy windows on thread 0.
+    probe_work_items.sort_unstable_by_key(|a| (a.target_id, a.win_s, a.win_e));
+
+    // Extract left-aligned normal indel-hint AND soft-clip ITD/del-hint summary in parallel across
+    // ALL tiles (including 1-read tiles!) so matched-normal somatic veto catches 1-read indels/ITDs.
+    let tile_entries: Vec<((u32, u32), ActiveTileBuffer)> = collector.tiles.into_iter().collect();
+    let normal_indel_hints: FxHashMap<NormalIndelHintKey, u32> = tile_entries
+        .par_iter()
+        .fold(
+            || (FxHashMap::<NormalIndelHintKey, u32>::default(), Vec::<u8>::with_capacity(640)),
+            |(mut local_map, mut ref_win), ((tid, tile_idx), buf)| {
+                let tid = *tid;
+                let tile_idx = *tile_idx;
+                let t = &idx.targets()[tid as usize];
+                for (h, &cnt) in &buf.cigar_hints {
+                    let la_local = left_align_cigar_hint_pos(idx, tid, h);
+                    let gpos = t.padded_start + la_local;
+                    let delta =
+                        (h.ins_seq.len() as i32 - h.ref_del_len as i32).clamp(-30000, 30000) as i16;
+                    if delta != 0 {
+                        let k = pack_normal_indel_hint_key(t.chrom_id, gpos, delta);
+                        *local_map.entry(k).or_insert(0) += cnt;
+                    }
+                }
+                let has_large_clip =
+                    buf.reads.iter().any(|m| m.left_clip >= 12 || m.right_clip >= 12);
+                if has_large_clip {
+                    let win_s = (tile_idx * ACTIVE_TILE_BP).saturating_sub(120);
+                    let win_e = ((tile_idx + 1) * ACTIVE_TILE_BP + 200).min(t.seq_len);
+                    if win_e > win_s + 24 {
+                        idx.unpack_target_slice(tid, win_s, (win_e - win_s) as usize, &mut ref_win);
+                        let mut seen_clip_frags: FxHashSet<(u32, i16)> = FxHashSet::default();
+                        for &m in &buf.reads {
+                            if m.left_clip < 12 && m.right_clip < 12 {
+                                continue;
+                            }
+                            let (seq, _) = m.unpack_seq_qual(&buf.arena);
+                            for (rel_anchor, delta) in
+                                probe_clip_indel_events(&ref_win, win_s, &seq, m)
+                            {
+                                let mut la_anchor = rel_anchor;
+                                if delta < 0 {
+                                    let del_len = (-delta) as usize;
+                                    let mut r_s = la_anchor;
+                                    let mut r_e = (r_s + del_len).min(ref_win.len());
+                                    while r_s > 0
+                                        && r_e > r_s
+                                        && ref_win[r_s - 1] == ref_win[r_e - 1]
+                                    {
+                                        r_s -= 1;
+                                        r_e -= 1;
+                                    }
+                                    la_anchor = r_s.saturating_sub(1);
+                                } else if delta > 0 {
+                                    let dup_len = delta as usize;
+                                    let mut pos = la_anchor;
+                                    while pos > dup_len
+                                        && ref_win[pos - 1] == ref_win[pos - dup_len - 1]
+                                    {
+                                        pos -= 1;
+                                    }
+                                    la_anchor = pos.saturating_sub(1);
+                                }
+                                if seen_clip_frags.insert((m.frag_id, delta)) {
+                                    let gpos = t.padded_start + win_s + la_anchor as u32;
+                                    let k = pack_normal_indel_hint_key(t.chrom_id, gpos, delta);
+                                    *local_map.entry(k).or_insert(0) += 1;
+                                }
+                            }
                         }
                     }
-                    // Only extrapolate subsampling scale when the tile actually buffered a
-                    // representative sample (>=32 events / >=24 refs) rather than being truncated
-                    // early by the global arena ceiling on deep (>=150x) WES!
-                    let ev_s = if retained_ev >= 32 && buf.event_reads > retained_ev {
-                        ((buf.event_reads as f64) / (retained_ev as f64)).min(3.0)
-                    } else {
-                        1.0
-                    };
-                    let seen_rf = buf.total_tile_reads.saturating_sub(buf.event_reads);
-                    let rf_s = if retained_rf >= 24 && seen_rf > retained_rf {
-                        ((seen_rf as f64) / (retained_rf as f64)).min(4.0)
-                    } else {
-                        1.0
-                    };
-                    tile_scales.insert(t_idx.min(u16::MAX as u32) as u16, (ev_s, rf_s));
                 }
+                (local_map, ref_win)
+            },
+        )
+        .map(|(local_map, _)| local_map)
+        .reduce(FxHashMap::default, |mut a, b| {
+            if a.len() < b.len() {
+                let mut b = b;
+                for (k, v) in a {
+                    *b.entry(k).or_insert(0) += v;
+                }
+                b
+            } else {
+                for (k, v) in b {
+                    *a.entry(k).or_insert(0) += v;
+                }
+                a
             }
-            if !unpacked.is_empty() {
-                probe_work_items.push(ProbeVerifyWork {
-                    target_id: tid,
-                    win_s,
-                    win_e,
-                    tile_scales,
-                    reads: unpacked,
-                    probe_haps,
-                });
-            }
-        }
-    }
+        });
 
-    // Extract left-aligned normal indel-hint AND soft-clip ITD/del-hint summary from ALL tiles
-    // (including 1-read tiles!) so matched-normal somatic veto catches even 1-read normal indels/ITDs.
-    let mut normal_indel_hints: FxHashMap<NormalIndelHintKey, u32> = FxHashMap::default();
     let mut by_target: FxHashMap<u32, Vec<(u32, ActiveTileBuffer)>> = FxHashMap::default();
-
-    for ((tid, tile_idx), buf) in collector.tiles {
-        let t = &idx.targets()[tid as usize];
-        for (h, &cnt) in &buf.cigar_hints {
-            let la_local = left_align_cigar_hint_pos(idx, tid, h);
-            let gpos = t.padded_start + la_local;
-            let delta = (h.ins_seq.len() as i32 - h.ref_del_len as i32).clamp(-30000, 30000) as i16;
-            if delta != 0 {
-                let k = pack_normal_indel_hint_key(t.chrom_id, gpos, delta);
-                *normal_indel_hints.entry(k).or_insert(0) += cnt;
-            }
-        }
-        // Also scan soft-clipped reads in this tile for large ITD / deletion hints (even when event_reads == 1!)
-        let has_large_clip = buf.reads.iter().any(|m| m.left_clip >= 12 || m.right_clip >= 12);
-        if has_large_clip {
-            let win_s = (tile_idx * ACTIVE_TILE_BP).saturating_sub(120);
-            let win_e = ((tile_idx + 1) * ACTIVE_TILE_BP + 200).min(t.seq_len);
-            if win_e > win_s + 24 {
-                let mut ref_win = Vec::with_capacity((win_e - win_s) as usize);
-                for off in win_s..win_e {
-                    ref_win.push(get_2bit_ascii(idx.target_seq_2bit(), t.seq_offset + off as u64));
-                }
-                let mut seen_clip_frags: FxHashSet<(u32, i16)> = FxHashSet::default();
-                for &m in &buf.reads {
-                    if m.left_clip < 12 && m.right_clip < 12 {
-                        continue;
-                    }
-                    let (seq, _) = m.unpack_seq_qual(&buf.arena);
-                    for (rel_anchor, delta) in probe_clip_indel_events(&ref_win, win_s, &seq, m) {
-                        // Left-align clip-derived deletion/ITD anchor in repeat tracts so normal
-                        // indel hints align with Pair-HMM left-aligned VCF coordinates.
-                        let mut la_anchor = rel_anchor;
-                        if delta < 0 {
-                            let del_len = (-delta) as usize;
-                            let mut r_s = la_anchor;
-                            let mut r_e = (r_s + del_len).min(ref_win.len());
-                            while r_s > 0 && r_e > r_s && ref_win[r_s - 1] == ref_win[r_e - 1] {
-                                r_s -= 1;
-                                r_e -= 1;
-                            }
-                            la_anchor = r_s.saturating_sub(1);
-                        } else if delta > 0 {
-                            let dup_len = delta as usize;
-                            let mut pos = la_anchor;
-                            while pos >= dup_len && pos > 0 && ref_win[pos - 1] == ref_win[pos - dup_len] {
-                                pos -= 1;
-                            }
-                            la_anchor = pos.saturating_sub(1);
-                        }
-                        if seen_clip_frags.insert((m.frag_id, delta)) {
-                            let gpos = t.padded_start + win_s + la_anchor as u32;
-                            let k = pack_normal_indel_hint_key(t.chrom_id, gpos, delta);
-                            *normal_indel_hints.entry(k).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        if buf.event_reads >= min_event_reads {
+    for ((tid, tile_idx), buf) in tile_entries {
+        if buf.event_reads >= min_event_reads && !buf.reads.is_empty() {
             by_target.entry(tid).or_default().push((tile_idx, buf));
         }
     }
@@ -883,95 +1205,94 @@ pub fn assemble_all_active_regions_with_probes(
         target_id: u32,
         win_s: u32,
         win_e: u32,
-        tile_scales: FxHashMap<u16, (f64, f64)>,
-        reads: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)>,
-        hints: FxHashMap<CigarIndelHint, u32>,
+        tiles: Vec<(u32, ActiveTileBuffer)>,
     }
 
+    let max_window_reads = 4 * (MAX_EVENT_READS_PER_TILE + MAX_REF_READS_PER_TILE);
     let mut work_items: Vec<ActiveWindowWork> = Vec::new();
     for (tid, mut tiles) in by_target {
         tiles.sort_unstable_by_key(|(idx, _)| *idx);
         let t_len = idx.targets()[tid as usize].seq_len;
-        let mut i = 0usize;
-        while i < tiles.len() {
-            let start_tile = tiles[i].0;
+        let mut iter = tiles.into_iter().peekable();
+        while let Some((start_tile, first_buf)) = iter.next() {
             let mut end_tile = start_tile;
+            let mut win_tiles = Vec::with_capacity(4);
+            let mut total_reads = first_buf.reads.len();
+            win_tiles.push((start_tile, first_buf));
+            // Cap merged multi-tile window at <= 4 tiles (<= 800 bp) without dropping reads from later tiles
+            while let Some((next_tile, _)) = iter.peek() {
+                let next_tile = *next_tile;
+                if next_tile <= end_tile + 1 && (next_tile - start_tile) < 4 {
+                    let (t_idx, buf) = iter.next().unwrap();
+                    end_tile = t_idx;
+                    total_reads += buf.reads.len();
+                    win_tiles.push((t_idx, buf));
+                } else {
+                    break;
+                }
+            }
+            let win_s = (start_tile * ACTIVE_TILE_BP).saturating_sub(80);
+            let win_e = ((end_tile + 1) * ACTIVE_TILE_BP + 160).min(t_len);
+            if win_e > win_s + 40 && total_reads > 0 {
+                work_items.push(ActiveWindowWork {
+                    target_id: tid,
+                    win_s,
+                    win_e,
+                    tiles: win_tiles,
+                });
+            }
+        }
+    }
+
+    // Coordinate order keeps adjacent windows on the same target hot in L1/L2 and evenly
+    // distributes heavy windows across Rayon's recursive slice splits.
+    work_items.sort_unstable_by_key(|x| (x.target_id, x.win_s, x.win_e));
+
+    let results: Vec<(Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>)> = work_items
+        .into_par_iter()
+        .map_init(PairHmmScratch::new, |hmm_scratch, item| {
             let mut tile_scales: FxHashMap<u16, (f64, f64)> = FxHashMap::default();
             let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
             let mut hints: FxHashMap<CigarIndelHint, u32> = FxHashMap::default();
-
-            let mut j = i;
-            // Cap merged multi-tile window at <= 4 tiles (<= 800 bp) without dropping reads from later tiles
-            while j < tiles.len()
-                && (j == i || (tiles[j].0 <= end_tile + 1 && (tiles[j].0 - start_tile) < 4))
-            {
-                let t_idx = tiles[j].0;
-                end_tile = t_idx;
+            for (t_idx, mut buf) in item.tiles {
                 let mut retained_events_tile = 0u32;
                 let mut retained_refs_tile = 0u32;
-                let max_cap = 4 * (MAX_EVENT_READS_PER_TILE + MAX_REF_READS_PER_TILE);
-                for &m in &tiles[j].1.reads {
-                    if unpacked.len() < max_cap {
+                for &m in &buf.reads {
+                    if unpacked.len() < max_window_reads {
                         if m.is_event() {
                             retained_events_tile += 1;
                         } else {
                             retained_refs_tile += 1;
                         }
-                        let (seq, qual) = m.unpack_seq_qual(&tiles[j].1.arena);
+                        let (seq, qual) = m.unpack_seq_qual(&buf.arena);
                         unpacked.push((seq, qual, m));
                     }
                 }
-                // Only extrapolate subsampling scale when this tile buffered a representative
-                // sample (>=32 events / >=24 refs) — never inflate 2-read global-arena-truncated
-                // artifacts into 20-read false positives on deep (>=150x) WES!
-                let event_scale = if retained_events_tile >= 32
-                    && tiles[j].1.event_reads > retained_events_tile
-                {
-                    ((tiles[j].1.event_reads as f64) / (retained_events_tile as f64)).min(3.0)
-                } else {
-                    1.0
-                };
-                let seen_refs_tile = tiles[j].1.total_tile_reads.saturating_sub(tiles[j].1.event_reads);
+                let event_scale =
+                    if retained_events_tile >= 32 && buf.event_reads > retained_events_tile {
+                        ((buf.event_reads as f64) / (retained_events_tile as f64)).min(3.0)
+                    } else {
+                        1.0
+                    };
+                let seen_refs_tile = buf.total_tile_reads.saturating_sub(buf.event_reads);
                 let ref_scale = if retained_refs_tile >= 24 && seen_refs_tile > retained_refs_tile {
                     ((seen_refs_tile as f64) / (retained_refs_tile as f64)).min(4.0)
                 } else {
                     1.0
                 };
                 tile_scales.insert(t_idx.min(u16::MAX as u32) as u16, (event_scale, ref_scale));
-                for (h, c) in std::mem::take(&mut tiles[j].1.cigar_hints) {
+                for (h, c) in std::mem::take(&mut buf.cigar_hints) {
                     *hints.entry(h).or_insert(0) += c;
                 }
-                j += 1;
             }
-            let win_s = (start_tile * ACTIVE_TILE_BP).saturating_sub(80);
-            let win_e = ((end_tile + 1) * ACTIVE_TILE_BP + 160).min(t_len);
-            if win_e > win_s + 40 && !unpacked.is_empty() {
-                work_items.push(ActiveWindowWork {
-                    target_id: tid,
-                    win_s,
-                    win_e,
-                    tile_scales,
-                    reads: unpacked,
-                    hints,
-                });
-            }
-            i = j;
-        }
-    }
-
-    work_items.sort_unstable_by_key(|x| (x.target_id, x.win_s, x.win_e));
-
-    let results: Vec<(Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>)> = work_items
-        .into_par_iter()
-        .map_init(PairHmmScratch::new, |hmm_scratch, item| {
             assemble_one_window(
                 idx,
                 item.target_id,
                 item.win_s,
                 item.win_e,
-                &item.tile_scales,
-                &item.reads,
-                &item.hints,
+                &tile_scales,
+                &unpacked,
+                &hints,
                 min_event_reads,
                 collect_probes,
                 hmm_scratch,
@@ -1049,12 +1370,7 @@ fn verify_probe_window(
     let target = &idx.targets()[target_id as usize];
     let win_len = (win_e - win_s) as usize;
     let mut ref_hap = Vec::with_capacity(win_len);
-    for off in win_s..win_e {
-        ref_hap.push(get_2bit_ascii(
-            idx.target_seq_2bit(),
-            target.seq_offset + off as u64,
-        ));
-    }
+    idx.unpack_target_slice(target_id, win_s, win_len, &mut ref_hap);
 
     let mut candidate_haps: Vec<Vec<u8>> = Vec::new();
     let mut seen_haps: FxHashSet<Vec<u8>> = FxHashSet::default();
@@ -1123,6 +1439,11 @@ fn verify_probe_window(
         let rel = v.pos.saturating_sub(target.padded_start + win_s) as usize;
         probe_edit_keys.contains(&(rel, v.ref_allele.clone(), v.alt_allele.clone()))
     });
+    for v in &mut vars {
+        if v.pos == target.padded_start + win_s && win_s > 0 {
+            normalize_window_start_indel(idx, target_id, target, v);
+        }
+    }
     vars
 }
 
@@ -1142,12 +1463,7 @@ fn assemble_one_window(
     let target = &idx.targets()[target_id as usize];
     let win_len = (win_e - win_s) as usize;
     let mut ref_hap = Vec::with_capacity(win_len);
-    for off in win_s..win_e {
-        ref_hap.push(get_2bit_ascii(
-            idx.target_seq_2bit(),
-            target.seq_offset + off as u64,
-        ));
-    }
+    idx.unpack_target_slice(target_id, win_s, win_len, &mut ref_hap);
 
     let mut candidate_haps: Vec<Vec<u8>> = Vec::new();
     let mut seen_haps: FxHashSet<Vec<u8>> = FxHashSet::default();
@@ -1209,7 +1525,7 @@ fn assemble_one_window(
         return (Vec::new(), Vec::new());
     }
 
-    score_candidate_haps_window(
+    let (mut vars, probes) = score_candidate_haps_window(
         target,
         target_id,
         win_s,
@@ -1222,7 +1538,62 @@ fn assemble_one_window(
         collect_probes,
         None,
         hmm_scratch,
-    )
+    );
+    if win_s > 0 {
+        for v in &mut vars {
+            if v.pos == target.padded_start + win_s {
+                normalize_window_start_indel(idx, target_id, target, v);
+            }
+        }
+    }
+    (vars, probes)
+}
+
+/// If a pure indel left-aligned all the way to `win_s` (`rel_pos == 0` with `win_s > 0`),
+/// `left_align_atomic_edit` fell back to a right-padded allele; continue left-aligning against
+/// the full target sequence and prepend a standard 1-bp VCF left anchor!
+fn normalize_window_start_indel(
+    idx: &MmapIndex,
+    target_id: u32,
+    target: &crate::index::TargetRecord,
+    v: &mut AssembledVariant,
+) {
+    if v.ref_allele.len() == v.alt_allele.len() || v.pos <= target.padded_start {
+        return;
+    }
+    // Only act on right-padded indels (identical trailing base, non-identical leading base or 1-bp right anchor)
+    let mut r = v.ref_allele.clone();
+    let mut a = v.alt_allele.clone();
+    if r.last() != a.last() || (r.len() > 1 && a.len() > 1) {
+        return;
+    }
+    // Strip the single trailing right-anchor base
+    r.pop();
+    a.pop();
+    let mut local = (v.pos - target.padded_start) as usize;
+    while local > 0 {
+        let prev = idx.target_base(target_id, (local - 1) as u32);
+        if a.is_empty() && !r.is_empty() && prev == *r.last().unwrap() {
+            local -= 1;
+            r.pop();
+            r.insert(0, prev);
+        } else if r.is_empty() && !a.is_empty() && prev == *a.last().unwrap() {
+            local -= 1;
+            a.pop();
+            a.insert(0, prev);
+        } else {
+            break;
+        }
+    }
+    if local > 0 {
+        let anchor = idx.target_base(target_id, (local - 1) as u32);
+        local -= 1;
+        r.insert(0, anchor);
+        a.insert(0, anchor);
+        v.pos = target.padded_start + local as u32;
+        v.ref_allele = r;
+        v.alt_allele = a;
+    }
 }
 
 /// Shared fragment-level multi-haplotype Pair-HMM marginalizer used by both standard active-region
@@ -1448,7 +1819,7 @@ fn score_candidate_haps_window(
                     ll_without = ll;
                 }
             }
-            let delta = ll_with - ll_without;
+            let delta = (ll_with - ll_without).clamp(-40.0, 40.0);
             let is_snv = es.ref_a.len() == 1 && es.alt_a.len() == 1;
             // For 1-bp SNVs, require delta > 3.5 (~BQ >= 12 / 15 Phred) to reject low-BQ noise;
             // for indels/MNVs/ITDs, delta > 1.2 (~5.2 Phred).
@@ -1887,6 +2258,157 @@ pub fn pair_hmm_log_lik_with_scratch(
     pair_hmm_log_lik_banded(q, qual, h, approx_h_start, 40, scratch)
 }
 
+#[inline]
+fn exact_match_pair_hmm_ll(m: usize, qual: &[u8], ln_match: &[f64; 64]) -> f64 {
+    const LN_STAY_M: f64 = -0.0002;
+    let mut ll = (m as f64) * LN_STAY_M;
+    for i in 0..m {
+        let q_idx = (qual.get(i).copied().unwrap_or(25) as usize).min(63);
+        ll += ln_match[q_idx];
+    }
+    ll
+}
+
+/// Vectorizable stack-allocated `f32` GATK forward Pair-HMM (matches GATK4 `VectorLoglessPairHMM`):
+/// splits `cur_m`/`cur_i` (zero horizontal dependency -> NEON `f32x4` SIMD) from the tight
+/// register-carried `cur_d` recurrence; returns `None` on underflow/overflow for exact `f64` fallback.
+#[allow(clippy::needless_range_loop)]
+fn pair_hmm_log_lik_banded_f32<const HAS_N: bool>(
+    q: &[u8],
+    qual: &[u8],
+    h: &[u8],
+    center_shift: i32,
+    band: usize,
+    scratch: &PairHmmScratch,
+) -> Option<f64> {
+    const MAX_STACK_W: usize = 95;
+    let m = q.len();
+    let n = h.len();
+    let width = 2 * band + 1;
+    if width > MAX_STACK_W {
+        return None;
+    }
+
+    const INIT_SCALE: f32 = 1.0e28;
+    const LN_INIT_SCALE: f64 = 28.0 * std::f64::consts::LN_10;
+    const P_GAP_OPEN: f32 = 1.0e-4;
+    const P_GAP_EXT: f32 = 0.1;
+    const P_STAY_M: f32 = 0.999_800_019_998_666_7_f64 as f32; // exp(-0.0002)
+    const P_GAP_TO_M: f32 = 0.900_000_464_644_940_2_f64 as f32; // exp(-0.10536)
+    const P_INS_EMIT: f32 = 0.25;
+
+    // Index `width` stays permanently 0.0f32 so `prev_m[b+1]`/`prev_i[b+1]` need no branch.
+    let mut cur_m = [0.0f32; MAX_STACK_W + 1];
+    let mut cur_i = [0.0f32; MAX_STACK_W + 1];
+    let mut cur_d = [0.0f32; MAX_STACK_W + 1];
+    let mut prev_m = [0.0f32; MAX_STACK_W + 1];
+    let mut prev_i = [0.0f32; MAX_STACK_W + 1];
+    let mut prev_d = [0.0f32; MAX_STACK_W + 1];
+
+    for (b, slot) in cur_m[..width].iter_mut().enumerate() {
+        let j = center_shift + (b as i32 - band as i32);
+        if j >= 0 && j <= n as i32 {
+            *slot = INIT_SCALE;
+        }
+    }
+
+    let mut ln_scale_accum = LN_INIT_SCALE;
+
+    for i in 1..=m {
+        std::mem::swap(&mut prev_m, &mut cur_m);
+        std::mem::swap(&mut prev_i, &mut cur_i);
+        std::mem::swap(&mut prev_d, &mut cur_d);
+
+        let qb = q[i - 1];
+        let q_idx = (qual.get(i - 1).copied().unwrap_or(25) as usize).min(63);
+        let p_match = scratch.p_match_f32[q_idx];
+        let p_mismatch = scratch.p_mismatch_f32[q_idx];
+
+        let base_j = (i as i32) + center_shift - (band as i32);
+        let b_lo = (1 - base_j).clamp(0, width as i32) as usize;
+        let b_hi = (n as i32 - base_j + 1).clamp(0, width as i32) as usize;
+
+        if b_lo >= b_hi {
+            return None;
+        }
+        if b_lo > 0 {
+            cur_m[..b_lo].fill(0.0);
+            cur_i[..b_lo].fill(0.0);
+            cur_d[..b_lo].fill(0.0);
+        }
+        if b_hi < width {
+            cur_m[b_hi..width].fill(0.0);
+            cur_i[b_hi..width].fill(0.0);
+            cur_d[b_hi..width].fill(0.0);
+        }
+
+        let len = b_hi - b_lo;
+        let h_start = (base_j + b_lo as i32 - 1) as usize;
+        let h_slice = &h[h_start..h_start + len];
+        let pm0 = &prev_m[b_lo..b_hi];
+        let pi0 = &prev_i[b_lo..b_hi];
+        let pd0 = &prev_d[b_lo..b_hi];
+        let pm1 = &prev_m[b_lo + 1..b_hi + 1];
+        let pi1 = &prev_i[b_lo + 1..b_hi + 1];
+        let cm_s = &mut cur_m[b_lo..b_hi];
+        let ci_s = &mut cur_i[b_lo..b_hi];
+
+        // Pass 1: branchless NEON `f32x4` vectorizable M & I states
+        for k in 0..len {
+            let hb = h_slice[k];
+            let emit = if HAS_N && (qb == b'N' || hb == b'N') {
+                P_INS_EMIT
+            } else if qb == hb {
+                p_match
+            } else {
+                p_mismatch
+            };
+            cm_s[k] = emit * (pm0[k] * P_STAY_M + (pi0[k] + pd0[k]) * P_GAP_TO_M);
+            ci_s[k] = P_INS_EMIT * (pm1[k] * P_GAP_OPEN + pi1[k] * P_GAP_EXT);
+        }
+
+        // Pass 2: register-carried horizontal D recurrence + row_max
+        let cd_s = &mut cur_d[b_lo..b_hi];
+        let mut m_prev = 0.0f32;
+        let mut d_prev = 0.0f32;
+        let mut row_max = 0.0f32;
+        for k in 0..len {
+            let cd = m_prev * P_GAP_OPEN + d_prev * P_GAP_EXT;
+            cd_s[k] = cd;
+            let cm = cm_s[k];
+            let ci = ci_s[k];
+            let m3 = cm.max(ci).max(cd);
+            if m3 > row_max {
+                row_max = m3;
+            }
+            m_prev = cm;
+            d_prev = cd;
+        }
+
+        if row_max <= 0.0 || !row_max.is_finite() {
+            return None;
+        }
+        if row_max < 1.0e-12 {
+            for k in 0..len {
+                cm_s[k] *= INIT_SCALE;
+                ci_s[k] *= INIT_SCALE;
+                cd_s[k] *= INIT_SCALE;
+            }
+            ln_scale_accum += LN_INIT_SCALE;
+        }
+    }
+
+    let mut total_prob = 0.0f64;
+    for b in 0..width {
+        total_prob += (cur_m[b] as f64) + (cur_i[b] as f64);
+    }
+    if total_prob <= 0.0 || !total_prob.is_finite() {
+        None
+    } else {
+        Some(total_prob.ln() - ln_scale_accum)
+    }
+}
+
 pub fn pair_hmm_log_lik_banded(
     q: &[u8],
     qual: &[u8],
@@ -1901,12 +2423,18 @@ pub fn pair_hmm_log_lik_banded(
         return -1e9;
     }
 
+    let q_has_n = memchr::memchr(b'N', q).is_some();
+    // Instant O(m) 0-mismatch fast-path at `approx_h_start` (skips 3 `memmem` scans on ~70% of REF reads!)
+    if !q_has_n && approx_h_start + m <= n && q == &h[approx_h_start..approx_h_start + m] {
+        return exact_match_pair_hmm_ll(m, qual, &scratch.ln_match);
+    }
+
     let mut center_shift = approx_h_start as i32;
     if m >= 20 {
         let mut best_dist = i32::MAX;
         for &probe_off in &[0usize, m / 2 - 5, m - 11] {
             let needle = &q[probe_off..probe_off + 11];
-            if needle.contains(&b'N') {
+            if q_has_n && memchr::memchr(b'N', needle).is_some() {
                 continue;
             }
             for pos in memchr::memmem::find_iter(h, needle).take(4) {
@@ -1920,22 +2448,28 @@ pub fn pair_hmm_log_lik_banded(
         }
     }
 
-    // Exact 0-mismatch fast-path: if `q` matches `h[cs..cs+m]` identically with no `N`,
+    // Exact 0-mismatch fast-path at shifted anchor: if `q` matches `h[cs..cs+m]` identically with no `N`,
     // gap-path probability mass is < 1e-4, so exact log-likelihood is computed in O(m) without DP!
-    if center_shift >= 0 {
+    if !q_has_n && center_shift >= 0 {
         let cs = center_shift as usize;
-        if cs + m <= n && q == &h[cs..cs + m] && !q.contains(&b'N') {
-            const LN_STAY_M: f64 = -0.0002;
-            let mut ll = (m as f64) * LN_STAY_M;
-            for i in 0..m {
-                let q_idx = (qual.get(i).copied().unwrap_or(25) as usize).min(63);
-                ll += scratch.ln_match[q_idx];
-            }
-            return ll;
+        if cs + m <= n && q == &h[cs..cs + m] {
+            return exact_match_pair_hmm_ll(m, qual, &scratch.ln_match);
         }
     }
 
-    // Linear-probability-space GATK-style banded Pair-HMM (ZERO exp()/ln() inside DP loop!):
+    // Fast vectorizable `f32` Pair-HMM first (GATK4 `VectorLoglessPairHMM`), falling back to exact
+    // `f64` DP on underflow/overflow or wide custom bands (`2 * band + 1 > 95`).
+    let has_n = q_has_n || memchr::memchr(b'N', h).is_some();
+    let f32_ll = if has_n {
+        pair_hmm_log_lik_banded_f32::<true>(q, qual, h, center_shift, band, scratch)
+    } else {
+        pair_hmm_log_lik_banded_f32::<false>(q, qual, h, center_shift, band, scratch)
+    };
+    if let Some(ll) = f32_ll {
+        return ll;
+    }
+
+    // Exact `f64` fallback (ZERO exp()/ln() inside DP loop!):
     // Initialized at `INIT_SCALE = 1e200` and dynamically rescaled by `1e200` if row_max < 1e-100.
     let width = 2 * band + 1;
     const INIT_SCALE: f64 = 1e200;
@@ -2033,17 +2567,15 @@ pub fn pair_hmm_log_lik_banded(
         }
     }
 
-    let mut best = 0.0f64;
+    // Sum M + I probabilities across the final row (standard forward Pair-HMM marginalization).
+    let mut total_prob = 0.0f64;
     for b in 0..width {
-        let v = scratch.cur_m[b].max(scratch.cur_i[b]).max(scratch.cur_d[b]);
-        if v > best {
-            best = v;
-        }
+        total_prob += scratch.cur_m[b] + scratch.cur_i[b];
     }
-    if best <= 0.0 {
+    if total_prob <= 0.0 || !total_prob.is_finite() {
         -1e18
     } else {
-        best.ln() - ln_scale_accum
+        total_prob.ln() - ln_scale_accum
     }
 }
 
@@ -2489,5 +3021,355 @@ mod tests {
             assert_eq!(col.tiles[&(tid, 0)].event_reads, 1);
             assert!(!col.tiles[&(tid, 0)].cigar_hints.is_empty());
         }
+    }
+
+    #[test]
+    fn test_active_region_prioritizes_core_splice_over_intronic_padding() {
+        let mut col = ActiveRegionCollector {
+            max_global_bytes: 2_000,
+            ..Default::default()
+        };
+        let seq = vec![b'A'; 100];
+        let qual = vec![b'I'; 100];
+        let mk_aln = |tid: u32, mapq: u8| ReadAlignment {
+            target_id: tid,
+            chrom_id: 0,
+            local_start: 10,
+            genomic_start: 1000,
+            ref_len: 100,
+            is_rc: false,
+            score: 180,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq,
+            mismatches: 0,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(50), CigarOp::Del(2), CigarOp::Match(50)],
+        };
+
+        // Low-MAPQ (<15) paralog read must not trigger active-region buffering.
+        col.record_event_read_prioritized(
+            1,
+            500,
+            &mk_aln(99, 12),
+            &seq,
+            &qual,
+            true,
+            true,
+            None,
+            |_| true,
+        );
+        assert!(!col.tiles.contains_key(&(99, 0)));
+
+        // Buffer 3 hot deep-intronic padding tiles (4 reads each, ~900 B) + 1 core tile (4 reads, ~300 B).
+        for tid in 1..=3u32 {
+            for r in 0..4u32 {
+                col.record_event_read_prioritized(
+                    10 + tid * 10 + r,
+                    500,
+                    &mk_aln(tid, 60),
+                    &seq,
+                    &qual,
+                    true,
+                    true,
+                    None,
+                    |_| false,
+                );
+            }
+        }
+        for r in 0..4u32 {
+            col.record_event_read_prioritized(
+                100 + r,
+                500,
+                &mk_aln(0, 60),
+                &seq,
+                &qual,
+                true,
+                true,
+                None,
+                |_| true,
+            );
+        }
+
+        // Push total arena past 75% (1,500 B) with additional core tiles so proactive eviction fires.
+        for tid in 10..=14u32 {
+            for r in 0..4u32 {
+                col.record_event_read_prioritized(
+                    200 + tid * 10 + r,
+                    500,
+                    &mk_aln(tid, 60),
+                    &seq,
+                    &qual,
+                    true,
+                    true,
+                    None,
+                    |_| true,
+                );
+            }
+        }
+
+        assert!(col.intronic_deprioritized);
+        assert_eq!(col.arena_dropped_reads, 0);
+        // Core/splice tiles remain completely intact.
+        assert_eq!(col.tiles[&(0, 0)].reads.len(), 4);
+        assert!(col.tiles[&(0, 0)].is_core_or_splice);
+        for tid in 10..=14u32 {
+            assert_eq!(col.tiles[&(tid, 0)].reads.len(), 4);
+        }
+        // Deep-intronic padding tiles were deterministically evicted while keeping CIGAR hints!
+        for tid in 1..=3u32 {
+            assert!(col.tiles[&(tid, 0)].reads.is_empty());
+            assert_eq!(col.tiles[&(tid, 0)].event_reads, 4);
+            assert!(!col.tiles[&(tid, 0)].cigar_hints.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_active_region_rate_based_eviction_and_low_bq_clip_filter() {
+        let mut col = ActiveRegionCollector {
+            max_global_bytes: 2_400,
+            ..Default::default()
+        };
+        let seq = vec![b'A'; 100];
+        let hi_qual = vec![b'I'; 100]; // Q40
+        let mut lo_clip_qual = vec![b'I'; 100];
+        for q in &mut lo_clip_qual[85..100] {
+            *q = b'#'; // Q2 low-quality 3' tail
+        }
+
+        let clip_aln = ReadAlignment {
+            target_id: 77,
+            chrom_id: 0,
+            local_start: 10,
+            genomic_start: 1000,
+            ref_len: 85,
+            is_rc: false,
+            score: 160,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq: 60,
+            mismatches: 0,
+            indels: 0,
+            left_clip: 0,
+            right_clip: 15,
+            cigar: smallvec::smallvec![CigarOp::Match(85), CigarOp::SoftClip(15)],
+        };
+        // Low-BQ 3' soft-clip must NOT trigger active-region buffering.
+        col.record_event_read_prioritized(1, 500, &clip_aln, &seq, &lo_clip_qual, true, true, None, |_| true);
+        assert!(!col.tiles.contains_key(&(77, 0)));
+
+        // High-BQ 3' soft-clip (e.g. ITD / large del) MUST trigger active-region buffering.
+        col.record_event_read_prioritized(2, 500, &clip_aln, &seq, &hi_qual, true, true, None, |_| true);
+        assert_eq!(col.tiles[&(77, 0)].reads.len(), 1);
+
+        let mk_indel = |tid: u32| ReadAlignment {
+            target_id: tid,
+            chrom_id: 0,
+            local_start: 10,
+            genomic_start: 1000,
+            ref_len: 100,
+            is_rc: false,
+            score: 180,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq: 60,
+            mismatches: 0,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(50), CigarOp::Del(2), CigarOp::Match(50)],
+        };
+        let mk_ref = |tid: u32| ReadAlignment {
+            indels: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(100)],
+            ..mk_indel(tid)
+        };
+
+        // Deep 175x noise tiles (targets 1..=5): 6 event reads out of 500 reads (1.2% rate).
+        // Must NOT buffer 48 REF reads, and MUST be evicted under pressure!
+        for tid in 1..=5u32 {
+            for r in 0..6u32 {
+                col.record_event_read_prioritized(
+                    100 + tid * 10 + r,
+                    500,
+                    &mk_indel(tid),
+                    &seq,
+                    &hi_qual,
+                    true,
+                    true,
+                    None,
+                    |_| true,
+                );
+            }
+            for r in 0..494u32 {
+                col.record_supporting_ref_read(
+                    10_000 + tid * 1000 + r,
+                    &mk_ref(tid),
+                    &seq,
+                    &hi_qual,
+                    true,
+                    true,
+                );
+            }
+        }
+        // True 10% somatic indel tile (target 0): 10 event reads out of 100 reads (10% rate).
+        for r in 0..10u32 {
+            col.record_event_read_prioritized(
+                500 + r,
+                500,
+                &mk_indel(0),
+                &seq,
+                &hi_qual,
+                true,
+                true,
+                None,
+                |_| true,
+            );
+        }
+        for r in 0..90u32 {
+            col.record_supporting_ref_read(
+                20_000 + r,
+                &mk_ref(0),
+                &seq,
+                &hi_qual,
+                true,
+                true,
+            );
+        }
+
+        let total_now = col.total_arena_bytes;
+        col.maybe_evict_cold_tiles(total_now);
+
+        // True 10% somatic indel tile stays 100% intact; 1.2% noise tiles are deterministically evicted!
+        assert_eq!(col.tiles[&(0, 0)].event_reads, 10);
+        assert!(!col.tiles[&(0, 0)].reads.is_empty());
+        for tid in 1..=5u32 {
+            assert!(
+                col.tiles[&(tid, 0)].reads.is_empty(),
+                "1.2% deep-WES noise tile {tid} should be evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn test_active_region_ignores_terminal_tip_indels_within_8bp_of_read_end() {
+        let mut col = ActiveRegionCollector::default();
+        let seq = vec![b'A'; 150];
+        let qual = vec![b'I'; 150];
+        let mk = |tid: u32, cigar: smallvec::SmallVec<[CigarOp; 8]>| ReadAlignment {
+            target_id: tid,
+            chrom_id: 0,
+            local_start: 20,
+            genomic_start: 1000,
+            ref_len: 149,
+            is_rc: false,
+            score: 260,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq: 60,
+            mismatches: 0,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar,
+        };
+
+        // 5'-tip 1-bp deletion at q_off=4 (e.g., inline 3-5 bp duplex UMI alignment artifact) -> ignore!
+        col.record_event_read_prioritized(
+            1,
+            500,
+            &mk(10, smallvec::smallvec![CigarOp::Match(4), CigarOp::Del(1), CigarOp::Match(146)]),
+            &seq,
+            &qual,
+            true,
+            true,
+            None,
+            |_| true,
+        );
+        // 3'-tip 1-bp insertion at q_off=145 (4 bp from read end) -> ignore!
+        col.record_event_read_prioritized(
+            2,
+            500,
+            &mk(11, smallvec::smallvec![CigarOp::Match(145), CigarOp::Ins(1), CigarOp::Match(4)]),
+            &seq,
+            &qual,
+            true,
+            true,
+            None,
+            |_| true,
+        );
+        assert!(!col.tiles.contains_key(&(10, 0)));
+        assert!(!col.tiles.contains_key(&(11, 0)));
+
+        // Interior 1-bp deletion at q_off=70 (>=8 bp from both ends) -> MUST trigger!
+        col.record_event_read_prioritized(
+            3,
+            500,
+            &mk(12, smallvec::smallvec![CigarOp::Match(70), CigarOp::Del(1), CigarOp::Match(80)]),
+            &seq,
+            &qual,
+            true,
+            true,
+            None,
+            |_| true,
+        );
+        assert_eq!(col.tiles[&(12, 0)].event_reads, 1);
+        assert_eq!(col.tiles[&(12, 0)].reads.len(), 1);
+
+        // SoftClip(10) + Match(2) + Del(1) + Match(137): aligned offset is only 2 (<8),
+        // even though raw q_off is 12 -> must NOT bypass the aligned-end tip-indel guard!
+        let mut sc_aln = mk(
+            13,
+            smallvec::smallvec![
+                CigarOp::SoftClip(10),
+                CigarOp::Match(2),
+                CigarOp::Del(1),
+                CigarOp::Match(137)
+            ],
+        );
+        sc_aln.left_clip = 10;
+        // Use low-BQ clip tail so only the tip-indel guard is under test (not interior_left_clip).
+        let mut sc_qual = qual.clone();
+        for q in &mut sc_qual[..10] {
+            *q = b'#';
+        }
+        col.record_event_read_prioritized(4, 500, &sc_aln, &seq, &sc_qual, true, true, None, |_| true);
+        assert!(!col.tiles.contains_key(&(13, 0)));
+
+        // Forced tile in record_supporting_ref_read must track arena_dropped_reads when saturated
+        // and enforce the unified MAX_FORCED_READS_PER_TILE total read cap.
+        let mut fcol = ActiveRegionCollector {
+            max_global_bytes: 200,
+            ..Default::default()
+        };
+        fcol.forced_tiles.insert((20, 0));
+        let ref_aln = ReadAlignment {
+            target_id: 20,
+            chrom_id: 0,
+            local_start: 10,
+            genomic_start: 1000,
+            ref_len: 100,
+            is_rc: false,
+            score: 200,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq: 60,
+            mismatches: 0,
+            indels: 0,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(100)],
+        };
+        let short_seq = vec![b'A'; 100];
+        let short_qual = vec![b'I'; 100];
+        for fid in 1..=10u32 {
+            fcol.record_supporting_ref_read(fid, &ref_aln, &short_seq, &short_qual, true, true);
+        }
+        assert!(
+            fcol.arena_dropped_reads > 0,
+            "forced-tile supporting REF reads dropped at full arena must increment arena_dropped_reads"
+        );
     }
 }

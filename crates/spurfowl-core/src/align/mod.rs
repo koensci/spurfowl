@@ -31,9 +31,9 @@ pub struct AlignConfig {
     pub min_score_frac: f32,
     /// Half-bandwidth for banded Gotoh affine-gap DP (default `24` bp).
     pub band_width: usize,
-    /// Maximum candidate target clusters evaluated per read (default `24`).
+    /// Maximum candidate target clusters evaluated per read (default `12`).
     pub max_target_candidates: usize,
-    /// Maximum candidate decoy clusters evaluated per read (default `12`).
+    /// Maximum candidate decoy clusters evaluated per read (default `8`).
     pub max_decoy_candidates: usize,
     /// Maximum paired-end fragment insert size in bp (default `1200`).
     pub max_insert_size: u32,

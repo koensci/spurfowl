@@ -199,6 +199,10 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
             };
             let chrom = cols[0];
             if is_vcf {
+                let flt = cols[6];
+                if flt != "PASS" && flt != "." {
+                    continue;
+                }
                 let ref_s = cols[3];
                 if ref_s.len() != 1 {
                     continue;
@@ -636,6 +640,11 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
     let stride_mask = (1u64 << stride_shift) - 1;
 
     if let Some(ref manifest_path) = cfg.microbial_manifest_path {
+        if cfg.fasta_path.is_none() {
+            return Err(SpurfowlError::Config(
+                "--fasta is required with --microbial-manifest so human-colliding k-mers are subtracted".into(),
+            ));
+        }
         let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
         let reader = open_maybe_gz(manifest_path)?;
         let mut kmer_owner: FxHashMap<u64, u16> = FxHashMap::default();

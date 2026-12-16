@@ -143,7 +143,10 @@ pub fn fingerprint_dna_sample(
     let mut covered = 0usize;
     for (i, fp) in fp_snps.iter().enumerate() {
         if let Some(tid) = binding.ann_to_sidx.get(fp.chrom_id as usize).copied().flatten() {
-            if let Some(&(_, _, c)) = profile.tracked_sites.get(&pack_genomic_key(tid, fp.pos)) {
+            if let Some(&(tr, ta, c)) = profile.tracked_sites.get(&pack_genomic_key(tid, fp.pos)) {
+                if tr != fp.ref_base() || ta != fp.alt_base() {
+                    continue;
+                }
                 let dp = c.ref_cnt + c.alt_cnt;
                 if dp >= min_dp {
                     obs[i] = Some((c.ref_cnt, c.alt_cnt, (fp.maf as f64).clamp(0.05, 0.50)));

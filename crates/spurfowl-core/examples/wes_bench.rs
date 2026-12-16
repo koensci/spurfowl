@@ -54,6 +54,16 @@ fn parse_rss_mb(stderr: &str) -> (f64, f64) {
     )
 }
 
+fn run_timed_cmd(bin: &str, args: &[&str]) -> std::process::Output {
+    if cfg!(target_os = "macos") && Path::new("/usr/bin/time").exists() {
+        let mut cmd = Command::new("/usr/bin/time");
+        cmd.arg("-l").arg(bin).args(args);
+        cmd.output().unwrap()
+    } else {
+        Command::new(bin).args(args).output().unwrap()
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let spurfowl_bin = args
@@ -115,10 +125,9 @@ fn main() {
     // Build `.sidx` v2 with competitive decoys via release binary
     let sidx_path = work_dir.join("bench.sidx");
     let t_idx = Instant::now();
-    let idx_out = Command::new("/usr/bin/time")
-        .args([
-            "-l",
-            spurfowl_bin,
+    let idx_out = run_timed_cmd(
+        spurfowl_bin,
+        &[
             "index",
             "--fasta",
             fa_path.to_str().unwrap(),
@@ -126,9 +135,8 @@ fn main() {
             bed_path.to_str().unwrap(),
             "-o",
             sidx_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+        ],
+    );
     assert!(
         idx_out.status.success(),
         "index failed: {}",
@@ -298,12 +306,12 @@ fn main() {
     for &threads in &[1usize, 4, 8] {
         let out_pref = work_dir.join(format!("prof_t{threads}/SAMPLE"));
         let t0 = Instant::now();
-        let out = Command::new("/usr/bin/time")
-            .args([
-                "-l",
-                spurfowl_bin,
+        let t_str = threads.to_string();
+        let out = run_timed_cmd(
+            spurfowl_bin,
+            &[
                 "-t",
-                &threads.to_string(),
+                &t_str,
                 "profile",
                 "-x",
                 sidx_path.to_str().unwrap(),
@@ -315,9 +323,8 @@ fn main() {
                 r2_path.to_str().unwrap(),
                 "-o",
                 out_pref.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+            ],
+        );
         let sec = t0.elapsed().as_secs_f64();
         let stderr_s = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "profile -t {threads} failed: {stderr_s}");

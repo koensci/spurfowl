@@ -18,10 +18,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-flate2.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
-spurfowl-core = { version = "0.1.0", path = "../spurfowl-core" }
+spurfowl-core = { version = "0.2.0", path = "../spurfowl-core" }
 
 [dev-dependencies]
+flate2.workspace = true
 tempfile.workspace = true

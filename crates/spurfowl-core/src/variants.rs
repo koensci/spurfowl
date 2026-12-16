@@ -73,6 +73,27 @@ pub struct VariantCallConfig {
     pub max_clip_frac: f64,
 }
 
+impl VariantCallConfig {
+    /// Single source of truth for mode-specific calling defaults (`germline`, `tumor-only`, `paired`).
+    pub fn for_mode(mode: CallingMode) -> Self {
+        match mode {
+            CallingMode::Germline => Self {
+                mode,
+                min_dp: 5,
+                min_alt: 2,
+                min_vaf: 0.15,
+                min_bq: 20.0,
+                min_mapq: 38.0,
+                ..Self::default()
+            },
+            CallingMode::TumorOnly | CallingMode::PairedSomatic => Self {
+                mode,
+                ..Self::default()
+            },
+        }
+    }
+}
+
 impl Default for VariantCallConfig {
     fn default() -> Self {
         Self {
@@ -216,11 +237,11 @@ pub fn compute_diploid_gt(
     let (p00, p01, p11) = if prior_af > 0.0 {
         let p = prior_af.clamp(1e-4, 0.999);
         let q = 1.0 - p;
-        // Blend HWE with coalescent floor so rare population-specific homozygotes
-        // are not crushed by a 10,000:1 HWE prior against 1/1 (caps 0/1:1/1 at <=4:1).
-        let hwe_00 = q * q;
-        let hwe_01 = 2.0 * p * q;
-        let hwe_11 = (p * p).max(0.25 * hwe_01);
+        // Blend HWE with the coalescent floor so rare known gnomAD variants never receive a
+        // *lower* prior than novel variants (theta) and rare homozygotes are not crushed.
+        let hwe_01 = (2.0 * p * q).max(theta);
+        let hwe_11 = (p * p).max(0.5 * theta).max(0.25 * hwe_01);
+        let hwe_00 = (q * q).max(1e-6);
         let s = hwe_00 + hwe_01 + hwe_11;
         (hwe_00 / s, hwe_01 / s, hwe_11 / s)
     } else {
@@ -424,26 +445,16 @@ pub fn call_variants(
         cfg.min_vaf
     };
 
-    // Separate active-region 1-bp SNVs (and germline MNV constituent SNPs) into a lookup map
-    // so Loop 2 performs unified Pair-HMM SNV rescue & indel-adjacent artifact suppression with
-    // zero duplicate VCF records.
-    let mut assembled_snvs: FxHashMap<(u32, u32, u8), &AssembledVariant> = FxHashMap::default();
+    // Collect germline MNV constituent SNPs into a lookup map so Loop 2 emits standard biallelic
+    // SNVs (matching GIAB/GATK/DeepVariant representation) with zero duplicate VCF records.
     let mut assembled_mnv_snvs: FxHashMap<(u32, u32, u8), &AssembledVariant> = FxHashMap::default();
     // Pre-sum total assembled non-SNV ALT counts per `(chrom_id, pos)` for accurate multi-allelic `ref_cnt`.
     let mut total_assembled_at_pos: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     for av in &profile.assembled_variants {
         if av.ref_allele.len() == 1 && av.alt_allele.len() == 1 {
-            let a2b = base_to_2bit(av.alt_allele[0]);
-            if a2b < 4 {
-                assembled_snvs
-                    .entry((av.chrom_id, av.pos, a2b))
-                    .and_modify(|prev| {
-                        if av.alt_count > prev.alt_count {
-                            *prev = av;
-                        }
-                    })
-                    .or_insert(av);
-            }
+            continue;
+        }
+        if av.ref_allele.contains(&b'N') || av.alt_allele.contains(&b'N') {
             continue;
         }
         let is_mnv = av.ref_allele.len() == av.alt_allele.len() && av.ref_allele.len() > 1;
@@ -477,6 +488,9 @@ pub fn call_variants(
         if av.ref_allele.len() == 1 && av.alt_allele.len() == 1 {
             continue;
         }
+        if av.ref_allele.contains(&b'N') || av.alt_allele.contains(&b'N') {
+            continue;
+        }
         let is_mnv = av.ref_allele.len() == av.alt_allele.len() && av.ref_allele.len() > 1;
         // In germline mode, emit phased adjacent SNPs as standard biallelic SNVs (matching
         // GIAB/GATK/DeepVariant representation) while keeping somatic MNVs (e.g. BRAF V600K) intact.
@@ -498,7 +512,7 @@ pub fn call_variants(
             continue;
         }
         let vaf = av.alt_count as f64 / dp.max(1) as f64;
-        if vaf < eff_min_vaf && !av.is_itd {
+        if vaf < eff_min_vaf {
             continue;
         }
         // For diploid 1/1 vs 0/1 genotyping ONLY: when Pair-HMM confirms almost zero spanning REF
@@ -745,7 +759,7 @@ pub fn call_variants(
 
     // 2. Sparse pileup + active-region Pair-HMM SNVs (ZERO A>G/T>C RNA-editing penalty!)
     let mut key_set: FxHashSet<u64> = profile.alt_obs.keys().copied().collect();
-    for &(cid, pos, a2b) in assembled_snvs.keys().chain(assembled_mnv_snvs.keys()) {
+    for &(cid, pos, a2b) in assembled_mnv_snvs.keys() {
         key_set.insert(pack_alt_key(cid, pos, a2b));
     }
     let mut sorted_keys: Vec<u64> = key_set.into_iter().collect();
@@ -757,10 +771,7 @@ pub fn call_variants(
             continue;
         }
         let obs_opt = profile.alt_obs.get(&key);
-        let asm_opt = assembled_snvs
-            .get(&(chrom_id, pos, alt_2b))
-            .or_else(|| assembled_mnv_snvs.get(&(chrom_id, pos, alt_2b)))
-            .copied();
+        let asm_opt = assembled_mnv_snvs.get(&(chrom_id, pos, alt_2b)).copied();
 
         let (near_passing_indel, inside_indel_span) = passing_indels_by_chrom
             .get(&chrom_id)
@@ -800,14 +811,12 @@ pub fn call_variants(
         // whose constituent SNP was completely missed in raw pileup (preserves exact pileup
         // per-base BQ, READ_END_BIAS, and CLIP_ARTIFACT filtering for all standard SNVs!).
         let use_asm = obs_opt.is_none()
-            && assembled_mnv_snvs
-                .get(&(chrom_id, pos, alt_2b))
-                .is_some_and(|av| {
-                    av.alt_count >= cfg.min_alt.max(4)
-                        && av.mapq_sum >= (av.alt_count as u64) * 50
-                        && av.alt_fwd > 0
-                        && av.alt_rev > 0
-                });
+            && asm_opt.is_some_and(|av| {
+                av.alt_count >= cfg.min_alt.max(4)
+                    && av.mapq_sum >= (av.alt_count as u64) * 50
+                    && av.alt_fwd > 0
+                    && av.alt_rev > 0
+            });
 
         let (
             alt_cnt,
@@ -902,6 +911,9 @@ pub fn call_variants(
         let Some(ref_b) = idx.ref_base_at(chrom_id, pos) else {
             continue;
         };
+        if ref_b == b'N' || base_to_2bit(ref_b) >= 4 {
+            continue;
+        }
         let alt_b = decode_base_2bit(alt_2b);
         if ref_b == alt_b {
             continue;

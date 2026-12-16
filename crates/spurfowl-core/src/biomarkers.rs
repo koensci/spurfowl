@@ -7,11 +7,12 @@
 //!   with reference-free fallback)
 //! - **DNA Sex QC** (`chrX`/`chrY` target depth ratios + non-PAR `chrX` het-SNP rate)
 
-use crate::error::Result;
+use crate::error::{Result, SpurfowlError};
 use crate::index::MmapIndex;
 use crate::pileup::{pack_genomic_key, MsiLocusCounts, ProfileResult};
 use crate::sann::{MmapAnn, SannBinding, GNOMAD_FLAG_COMMON_BAF};
-use crate::variants::{ln_binom, VariantCall};
+use crate::variants::VariantCall;
+use rustc_hash::FxHashSet;
 use statrs::distribution::{ChiSquared, ContinuousCDF};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -19,14 +20,58 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 /// Tumor Mutational Burden (TMB) summary with exact callable target-BED denominator.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TmbReport {
+    /// `false` in Germline mode (somatic TMB is not applicable; emits `NA` in TSV/QC outputs).
+    pub applicable: bool,
     pub callable_core_bp: u64,
     pub callable_mb: f64,
     pub pass_somatic_total: usize,
     pub pass_nonsynonymous_coding: usize,
     pub tmb_all_per_mb: f64,
     pub tmb_nonsyn_per_mb: f64,
+}
+
+impl Default for TmbReport {
+    fn default() -> Self {
+        Self {
+            applicable: true,
+            callable_core_bp: 0,
+            callable_mb: 0.0,
+            pass_somatic_total: 0,
+            pass_nonsynonymous_coding: 0,
+            tmb_all_per_mb: 0.0,
+            tmb_nonsyn_per_mb: 0.0,
+        }
+    }
+}
+
+impl TmbReport {
+    /// Compute callable core denominator for a germline run while marking somatic TMB not applicable.
+    pub fn germline_not_applicable(
+        idx: &MmapIndex,
+        profile: &ProfileResult,
+        min_dp: u32,
+    ) -> Self {
+        let mut callable_bp = 0u64;
+        for t in idx.targets() {
+            for local in 0..t.seq_len {
+                let d_idx = (t.depth_offset + local as u64) as usize;
+                if idx.is_core_depth_idx(d_idx) && exact_depth_at(profile, d_idx) >= min_dp {
+                    callable_bp += 1;
+                }
+            }
+        }
+        Self {
+            applicable: false,
+            callable_core_bp: callable_bp,
+            callable_mb: (callable_bp as f64) / 1_000_000.0,
+            pass_somatic_total: 0,
+            pass_nonsynonymous_coding: 0,
+            tmb_all_per_mb: 0.0,
+            tmb_nonsyn_per_mb: 0.0,
+        }
+    }
 }
 
 /// Compute exact TMB from called variants and the dense target depth array (`min_dp` default `20`).
@@ -79,6 +124,7 @@ pub fn compute_tmb(
 
     let mb = (callable_bp as f64) / 1_000_000.0;
     TmbReport {
+        applicable: true,
         callable_core_bp: callable_bp,
         callable_mb: mb,
         pass_somatic_total: total_pass,
@@ -379,7 +425,7 @@ pub struct ContaminationReport {
     pub status: &'static str,
 }
 
-/// Estimate cross-sample human DNA contamination fraction `alpha in [0.0, 0.50]`.
+/// Estimate cross-sample human DNA contamination fraction `alpha in [0.0, 0.30]`.
 /// Uses population allele frequencies (`GnomadSnps`) when `.sann` is provided (VerifyBamID/ContEst
 /// MLE), falling back to homozygous minor-allele excess when `.sann` is absent.
 pub fn estimate_contamination(
@@ -392,6 +438,7 @@ pub fn estimate_contamination(
     // Band width 0.25 retains >15-25% contaminated homozygous sites while truncation conditioning
     // + a 2% uniform LOH outlier floor keep both clean and LOH-heavy tumors unbiased!
     const HOM_BAND: f64 = 0.25;
+    let mut seen_pos: FxHashSet<u64> = FxHashSet::default();
     if let (Some(a), Some(b)) = (ann, binding) {
         for s in a.gnomad_snps() {
             if (s.alleles_flags & GNOMAD_FLAG_COMMON_BAF) == 0 || s.af_popmax < 0.05 || s.af_popmax > 0.95 {
@@ -400,7 +447,11 @@ pub fn estimate_contamination(
             let Some(tid) = b.ann_to_sidx.get(s.chrom_id as usize).copied().flatten() else {
                 continue;
             };
-            if let Some(&(_, _, counts)) = profile.tracked_sites.get(&pack_genomic_key(tid, s.pos)) {
+            let gkey = pack_genomic_key(tid, s.pos);
+            if let Some(&(tr, ta, counts)) = profile.tracked_sites.get(&gkey) {
+                if tr != s.ref_base() || ta != s.alt_base() || !seen_pos.insert(gkey) {
+                    continue;
+                }
                 let dp = counts.ref_cnt + counts.alt_cnt;
                 if dp < 20 {
                     continue;
@@ -419,7 +470,11 @@ pub fn estimate_contamination(
                 let Some(tid) = b.ann_to_sidx.get(fp.chrom_id as usize).copied().flatten() else {
                     continue;
                 };
-                if let Some(&(_, _, counts)) = profile.tracked_sites.get(&pack_genomic_key(tid, fp.pos)) {
+                let gkey = pack_genomic_key(tid, fp.pos);
+                if let Some(&(tr, ta, counts)) = profile.tracked_sites.get(&gkey) {
+                    if tr != fp.ref_base() || ta != fp.alt_base() || !seen_pos.insert(gkey) {
+                        continue;
+                    }
                     let dp = counts.ref_cnt + counts.alt_cnt;
                     if dp < 20 {
                         continue;
@@ -439,7 +494,11 @@ pub fn estimate_contamination(
     let method = if !obs_sites.is_empty() {
         "VerifyBamID_Population_MLE"
     } else {
-        for &(_, _, counts) in profile.tracked_sites.values() {
+        // Sort keys before iterating so float summation order is 100% invariant between live & .sprof!
+        let mut keys: Vec<u64> = profile.tracked_sites.keys().copied().collect();
+        keys.sort_unstable();
+        for gkey in keys {
+            let &(_, _, counts) = &profile.tracked_sites[&gkey];
             let dp = counts.ref_cnt + counts.alt_cnt;
             if dp < 20 {
                 continue;
@@ -469,12 +528,96 @@ pub fn estimate_contamination(
         .filter(|&&(m, dp, _)| m >= 2 && (m as f64 / dp as f64) >= 0.015)
         .count();
 
+    // Precompute ln(n!) table and all alpha-independent per-site terms ONCE (~50x speedup on 20k sites!).
+    let max_dp = obs_sites.iter().map(|&(_, dp, _)| dp as usize).max().unwrap_or(0);
+    let mut ln_fact = vec![0.0f64; max_dp + 1];
+    for i in 1..=max_dp {
+        ln_fact[i] = ln_fact[i - 1] + (i as f64).ln();
+    }
+    let fast_ln_binom = |n: u32, k: u32| -> f64 {
+        ln_fact[n as usize] - ln_fact[k as usize] - ln_fact[(n - k) as usize]
+    };
+    let fast_binom_cdf = |n: u32, k_max: u32, p: f64| -> f64 {
+        if k_max >= n {
+            return 1.0;
+        }
+        let pc = p.clamp(1e-12, 1.0 - 1e-12);
+        if n > 300 {
+            let mu = n as f64 * pc;
+            let sd = (mu * (1.0 - pc)).sqrt().max(1e-6);
+            let z = (k_max as f64 + 0.5 - mu) / (sd * std::f64::consts::SQRT_2);
+            return (0.5 * (1.0 + statrs::function::erf::erf(z))).clamp(1e-15, 1.0);
+        }
+        let lp = pc.ln();
+        let lq = (1.0 - pc).ln();
+        let mut s = 0.0f64;
+        for k in 0..=k_max {
+            let v = (fast_ln_binom(n, k) + (k as f64) * lp + ((n - k) as f64) * lq).exp();
+            s += v;
+            if s >= 1.0 {
+                return 1.0;
+            }
+        }
+        s.clamp(1e-15, 1.0)
+    };
+
+    let eps = 0.0015f64;
+    let p_err = eps / 3.0;
+    let ln_p_err = p_err.ln();
+    let ln_1m_p_err = (1.0 - p_err).ln();
+    let ln_098 = (0.98f64).ln();
+    let ln_002 = (0.02f64).ln();
+
+    struct PrecompSite {
+        dp: u32,
+        k_max: u32,
+        mf: f64,
+        rf: f64,
+        lb: f64,
+        two_fq: f64,
+        ff: f64,
+        ln_two_fq: f64,
+        ln_ff: f64,
+        t0: f64,
+        z0: f64,
+        unif_term: f64,
+    }
+    let precomp: Vec<PrecompSite> = obs_sites
+        .iter()
+        .map(|&(m, dp, f_pop)| {
+            let f = f_pop.clamp(0.01, 0.99);
+            let q = 1.0 - f;
+            let k_max = ((dp as f64) * HOM_BAND).floor() as u32;
+            let lb = fast_ln_binom(dp, m);
+            let mf = m as f64;
+            let rf = (dp - m) as f64;
+            let qq = q * q;
+            let two_fq = 2.0 * f * q;
+            let ff = f * f;
+            let t0 = qq.ln() + lb + mf * ln_p_err + rf * ln_1m_p_err;
+            let z0 = qq * fast_binom_cdf(dp, k_max, p_err);
+            let unif_term = ln_002 - ((k_max + 1) as f64).ln();
+            PrecompSite {
+                dp,
+                k_max,
+                mf,
+                rf,
+                lb,
+                two_fq,
+                ff,
+                ln_two_fq: two_fq.ln(),
+                ln_ff: ff.ln(),
+                t0,
+                z0,
+                unif_term,
+            }
+        })
+        .collect();
+
     // Truncation-conditioned VerifyBamID 3-component contaminant genotype mixture MLE over
     // alpha in [0.000 .. 0.300] (step 0.002) with a 2% uniform LOH/outlier floor so:
     //  - 15-30% cross-contamination does NOT suffer downward truncation collapse, AND
     //  - rare LOH-shifted tumor het SNPs near 0.15-0.25 do NOT inflate clean samples!
-    let eps = 0.0015f64;
-    let p_err = eps / 3.0;
     let mut best_alpha = 0.0f64;
     let mut best_ll = f64::NEG_INFINITY;
 
@@ -482,31 +625,22 @@ pub fn estimate_contamination(
         let alpha = step as f64 * 0.002;
         let p_het = ((1.0 - eps) * (0.5 * alpha) + p_err * (1.0 - 0.5 * alpha)).clamp(1e-6, 0.999);
         let p_hom = ((1.0 - eps) * alpha + p_err * (1.0 - alpha)).clamp(1e-6, 0.999);
+        let ln_p_het = p_het.ln();
+        let ln_1m_p_het = (1.0 - p_het).ln();
+        let ln_p_hom = p_hom.ln();
+        let ln_1m_p_hom = (1.0 - p_hom).ln();
         let mut ll = 0.0f64;
-        for &(m, dp, f_pop) in &obs_sites {
-            let f = f_pop.clamp(0.01, 0.99);
-            let q = 1.0 - f;
-            let k_max = ((dp as f64) * HOM_BAND).floor() as u32;
-            let lb = ln_binom(dp, m);
-            let mf = m as f64;
-            let rf = (dp - m) as f64;
-            let t0 = (q * q).ln() + lb + mf * p_err.ln() + rf * (1.0 - p_err).ln();
-            let t1 = (2.0 * f * q).ln() + lb + mf * p_het.ln() + rf * (1.0 - p_het).ln();
-            let t2 = (f * f).ln() + lb + mf * p_hom.ln() + rf * (1.0 - p_hom).ln();
-            let hi = t0.max(t1).max(t2);
-            let raw_ll = hi + ((t0 - hi).exp() + (t1 - hi).exp() + (t2 - hi).exp()).ln();
-            // Truncation normalizer Z = P(K <= k_max | dp, alpha, f)
-            let z = (q * q) * binom_cdf_approx(dp, k_max, p_err)
-                + (2.0 * f * q) * binom_cdf_approx(dp, k_max, p_het)
-                + (f * f) * binom_cdf_approx(dp, k_max, p_hom);
-            let cond_ll = raw_ll - z.max(1e-6).ln();
-            // 2% uniform LOH outlier floor inside [0..=k_max]
-            let unif_ll = -((k_max + 1) as f64).ln();
-            let hi2 = ((0.98f64).ln() + cond_ll).max((0.02f64).ln() + unif_ll);
-            ll += hi2
-                + (((0.98f64).ln() + cond_ll - hi2).exp()
-                    + ((0.02f64).ln() + unif_ll - hi2).exp())
-                .ln();
+        for s in &precomp {
+            let t1 = s.ln_two_fq + s.lb + s.mf * ln_p_het + s.rf * ln_1m_p_het;
+            let t2 = s.ln_ff + s.lb + s.mf * ln_p_hom + s.rf * ln_1m_p_hom;
+            let hi = s.t0.max(t1).max(t2);
+            let raw_ll = hi + ((s.t0 - hi).exp() + (t1 - hi).exp() + (t2 - hi).exp()).ln();
+            let z = s.z0
+                + s.two_fq * fast_binom_cdf(s.dp, s.k_max, p_het)
+                + s.ff * fast_binom_cdf(s.dp, s.k_max, p_hom);
+            let cond_term = ln_098 + (raw_ll - z.max(1e-6).ln());
+            let hi2 = cond_term.max(s.unif_term);
+            ll += hi2 + ((cond_term - hi2).exp() + (s.unif_term - hi2).exp()).ln();
         }
         if ll > best_ll {
             best_ll = ll;
@@ -614,7 +748,7 @@ pub fn infer_dna_sex(idx: &MmapIndex, profile: &ProfileResult, variants: &[Varia
     if chrx_cov == 0 {
         for v in variants {
             let non_par_v = !chrx_full || (v.pos > 2_781_479 && v.pos < 155_701_383);
-            if v.chrom == "chrX" && v.is_pass() && v.var_type == "SNV" && non_par_v {
+            if v.chrom == "chrX" && v.is_pass() && v.var_type == "SNV" && v.dp >= 15 && non_par_v {
                 chrx_cov += 1;
                 if v.vaf >= 0.25 && v.vaf <= 0.75 {
                     chrx_het += 1;
@@ -842,28 +976,6 @@ fn is_standard_autosome(cname: &str) -> bool {
     body.parse::<u32>().is_ok_and(|n| (1..=22).contains(&n))
 }
 
-/// Fast, numerically stable Binomial CDF `P(K <= k_max | n, p)` for truncation normalization.
-fn binom_cdf_approx(n: u32, k_max: u32, p: f64) -> f64 {
-    if k_max >= n {
-        return 1.0;
-    }
-    let pc = p.clamp(1e-6, 1.0 - 1e-6);
-    if n <= 300 {
-        let mut sum = 0.0f64;
-        let ln_p = pc.ln();
-        let ln_q = (1.0 - pc).ln();
-        for k in 0..=k_max {
-            sum += (ln_binom(n, k) + (k as f64) * ln_p + ((n - k) as f64) * ln_q).exp();
-        }
-        return sum.clamp(1e-12, 1.0);
-    }
-    // Normal approximation with continuity correction for very deep DP > 300
-    let mu = n as f64 * pc;
-    let sd = (mu * (1.0 - pc)).sqrt().max(1e-6);
-    let z = (k_max as f64 + 0.5 - mu) / (sd * std::f64::consts::SQRT_2);
-    (0.5 * (1.0 + statrs::function::erf::erf(z))).clamp(1e-12, 1.0)
-}
-
 fn hist_quantile_with_overflow(
     hist: &[u64],
     hi: &BTreeMap<u32, u64>,
@@ -910,28 +1022,36 @@ fn hist_quantile(hist: &[u64], total: u64, q: f64) -> f64 {
 }
 
 pub fn write_tmb_tsv(path: &Path, report: &TmbReport) -> Result<()> {
-    let f = File::create(path)?;
+    let f = File::create(path).map_err(|e| SpurfowlError::io_path(path, e))?;
     let mut w = BufWriter::new(f);
     writeln!(
         w,
         "Callable_Core_BP\tCallable_Mb\tPASS_Somatic_Total\tPASS_Nonsynonymous_Coding\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb"
     )?;
-    writeln!(
-        w,
-        "{}\t{:.6}\t{}\t{}\t{:.4}\t{:.4}",
-        report.callable_core_bp,
-        report.callable_mb,
-        report.pass_somatic_total,
-        report.pass_nonsynonymous_coding,
-        report.tmb_all_per_mb,
-        report.tmb_nonsyn_per_mb
-    )?;
+    if report.applicable {
+        writeln!(
+            w,
+            "{}\t{:.6}\t{}\t{}\t{:.4}\t{:.4}",
+            report.callable_core_bp,
+            report.callable_mb,
+            report.pass_somatic_total,
+            report.pass_nonsynonymous_coding,
+            report.tmb_all_per_mb,
+            report.tmb_nonsyn_per_mb
+        )?;
+    } else {
+        writeln!(
+            w,
+            "{}\t{:.6}\tNA\tNA\tNA\tNA",
+            report.callable_core_bp, report.callable_mb
+        )?;
+    }
     w.flush()?;
     Ok(())
 }
 
 pub fn write_msi_tsv(path: &Path, report: &MsiReport) -> Result<()> {
-    let f = File::create(path)?;
+    let f = File::create(path).map_err(|e| SpurfowlError::io_path(path, e))?;
     let mut w = BufWriter::new(f);
     writeln!(w, "Chrom\tPos\tMotif\tRef_BP\tSpanning_Reads\tNonRef_Frac\tP_Value\tUnstable")?;
     for r in &report.loci {

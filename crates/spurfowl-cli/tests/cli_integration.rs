@@ -350,4 +350,83 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     let kin = std::fs::read_to_string(coh_dir.join("cohort_pairwise_kinship.tsv")).unwrap();
     assert!(kin.contains("Same_Donor_Confirmed"), "Tumor & Normal in cohort must match kinship: {kin}");
     assert!(coh_dir.join("cohort_cnv_pon.tsv").exists());
+
+    // 9. True multi-chunk (-t 1 vs -t 4, --chunk-size 16) full byte-for-byte VCF & QC determinism!
+    let det1 = dir.path().join("det_t1/S");
+    let det4 = dir.path().join("det_t4/S");
+    for (th, outp) in [("1", &det1), ("4", &det4)] {
+        let st = Command::new(spurfowl_bin())
+            .args([
+                "-t", th, "profile",
+                "-x", sidx_path.to_str().unwrap(),
+                "-d", sann_path.to_str().unwrap(),
+                "--mode", "germline",
+                "--chunk-size", "16",
+                "-1", t_r1.to_str().unwrap(),
+                "-2", t_r2.to_str().unwrap(),
+                "-o", outp.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "multi-chunk -t {th} failed: {}", String::from_utf8_lossy(&st.stderr));
+    }
+    assert_eq!(
+        read_gz_to_string(&dir.path().join("det_t1/S.variants.vcf.gz")),
+        read_gz_to_string(&dir.path().join("det_t4/S.variants.vcf.gz")),
+        "Multi-chunk -t 1 and -t 4 VCFs must be byte-for-byte identical!"
+    );
+    let det_qc = std::fs::read_to_string(dir.path().join("det_t1/S.qc.tsv")).unwrap();
+    assert!(
+        det_qc.contains("\tNA\tNA\t") && det_qc.contains("Arena_Dropped_Reads"),
+        "Germline QC must report NA TMB and Arena_Dropped_Reads:\n{det_qc}"
+    );
+    let som_fq_qc = std::fs::read_to_string(dir.path().join("som_fq/PAIR.somatic.qc.tsv")).unwrap();
+    let som_tp_qc = std::fs::read_to_string(dir.path().join("som_tp/PAIR.somatic.qc.tsv")).unwrap();
+    assert!(som_fq_qc.contains("\ttrue\t"), "FASTQ somatic QC must mark Normal_Probe_Verified=true:\n{som_fq_qc}");
+    assert!(som_tp_qc.contains("\tfalse\t"), "Checkpoint compare QC must mark Normal_Probe_Verified=false:\n{som_tp_qc}");
+
+    // 10. CLI argument validation & error exit codes
+    let st_bad_mode = Command::new(spurfowl_bin())
+        .args(["profile", "-x", sidx_path.to_str().unwrap(), "--mode", "paired", "-1", t_r1.to_str().unwrap(), "-o", dir.path().join("bad/X").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!st_bad_mode.status.success(), "--mode paired must be rejected in `profile`");
+
+    let st_bad_t = Command::new(spurfowl_bin())
+        .args(["-t", "0", "inspect-db", "-d", sann_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!st_bad_t.status.success(), "-t 0 must be rejected");
+
+    let st_bad_vaf = Command::new(spurfowl_bin())
+        .args(["profile", "-x", sidx_path.to_str().unwrap(), "--min-vaf", "1.5", "-1", t_r1.to_str().unwrap(), "-o", dir.path().join("bad/Y").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!st_bad_vaf.status.success(), "--min-vaf 1.5 must be rejected");
+
+    // 11. `.sann` REF mismatch guard: build a corrupted gnomAD DB with wrong REF bases -> must fail inspect-db!
+    let bad_gnomad = dir.path().join("bad_gnomad.tsv");
+    {
+        let mut w = BufWriter::new(File::create(&bad_gnomad).unwrap());
+        writeln!(w, "chrom\tpos\tref\talt\taf_popmax").unwrap();
+        for pos in (1501..1580).step_by(3) {
+            // Deliberately supply wrong REF base relative to chr1
+            let actual = chr1[(pos - 1) as usize] as char;
+            let wrong = if actual == 'A' { 'C' } else { 'A' };
+            let alt = if wrong == 'G' { 'T' } else { 'G' };
+            writeln!(w, "chr1\t{pos}\t{wrong}\t{alt}\t0.30").unwrap();
+        }
+        w.flush().unwrap();
+    }
+    let bad_sann = dir.path().join("bad_ref.sann");
+    let st_bdb = Command::new(spurfowl_bin())
+        .args(["build-db", "-x", sidx_path.to_str().unwrap(), "--gnomad", bad_gnomad.to_str().unwrap(), "-o", bad_sann.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(st_bdb.status.success());
+    let st_ins = Command::new(spurfowl_bin())
+        .args(["inspect-db", "-d", bad_sann.to_str().unwrap(), "-x", sidx_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!st_ins.status.success(), "inspect-db must fail on mismatched .sann REF bases");
 }

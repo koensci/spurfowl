@@ -250,9 +250,20 @@ fn test_spurfowl_end_to_end_wes_suite() {
         writeln!(f, "Name\tCategory\tAccession\tFasta_Path").unwrap();
         writeln!(f, "Mycoplasma_hyorhinis\tMycoplasma\tNC_014448\t{}", myco_fa.display()).unwrap();
     }
+    let human_fa = dir.path().join("human.fa");
+    {
+        let mut f = BufWriter::new(File::create(&human_fa).unwrap());
+        for (cname, cseq) in &chrom_seqs {
+            writeln!(f, ">{cname}").unwrap();
+            f.write_all(cseq).unwrap();
+            writeln!(f).unwrap();
+        }
+        f.flush().unwrap();
+    }
     let sann_path = dir.path().join("test.sann");
     let db_cfg = BuildDbConfig {
         sidx_path: Some(sidx_path.clone()),
+        fasta_path: Some(human_fa),
         microbial_manifest_path: Some(manifest_path),
         microbial_stride_shift: 1, // 50% k-mer density for small synthetic genome
         ..BuildDbConfig::default()
@@ -1126,11 +1137,21 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
         writeln!(mm, "EBV\tVirus\tNC_007605\t{}", micro_fa_b.display()).unwrap();
     }
 
+    let human_fa_p3 = dir.path().join("human_p3.fa");
+    {
+        let mut f = BufWriter::new(File::create(&human_fa_p3).unwrap());
+        for c in idx.chroms() {
+            writeln!(f, ">{}", idx.str_of(c.name)).unwrap();
+            writeln!(f, "ACGTACGTACGTACGTACGTACGTACGTACGT").unwrap();
+        }
+        f.flush().unwrap();
+    }
     let sann_path = dir.path().join("p3.sann");
     build_sann_from_files(
         &sann_path,
         &BuildDbConfig {
             sidx_path: Some(sidx.clone()),
+            fasta_path: Some(human_fa_p3),
             gnomad_path: Some(gnomad_tsv),
             fp_snps_path: Some(fp_tsv),
             cell_lines_meta_path: Some(cl_meta),
@@ -1589,4 +1610,174 @@ fn test_stage4_matched_normal_haplotype_rescoring_clustered_germline_vs_somatic_
         "Matched-normal Pair-HMM probe should detect germline DEL reads in Normal, got normal_alt={}",
         germ_del.normal_alt
     );
+}
+
+#[test]
+fn test_audit_regressions_n_mask_mane_short_mate_msi_sync_priors_tmb() {
+    use spurfowl_core::align::{align_paired_reads, AlignConfig, AlignScratch, PairedAlignOutcome};
+    use spurfowl_core::biomarkers::{write_tmb_tsv, TmbReport};
+    use spurfowl_core::dedup::UmiMode;
+    use spurfowl_core::io::{PairedFastqReader, PairedQualChunk};
+    use spurfowl_core::orf::CodingConsequence;
+    use spurfowl_core::seq::find_microsatellites_in_seq;
+    use spurfowl_core::variants::compute_diploid_gt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Reference N-base preservation in `.sidx` TargetAmbigRuns + zero false A>X calls
+    let mut chr1 = gen_dna(77777, 8_000);
+    // Insert a 12-bp N gap inside target 0 (1001..=1600) at 1-based 1250..=1261
+    for b in &mut chr1[1249..1261] {
+        *b = b'N';
+    }
+    // Build a clean coding exon for MANE_Select vs longer Ensembl_canonical test on chr1:3001..=3600
+    // Exon A (extra 120-bp upstream CDS only in longer Ensembl_canonical isoform): 3001..=3120 (starts with ATG, no stops)
+    // Shared coding exon: 3301..=3420 (starts with ATG, codon 5 = GTG (Val) at 3313..=3315 -> GAG (Glu) when T>A at 3314!)
+    let mut no_stop_120 = b"ATG".to_vec();
+    while no_stop_120.len() < 120 {
+        no_stop_120.extend_from_slice(b"GCT");
+    }
+    chr1[3000..3120].copy_from_slice(&no_stop_120);
+    let mut shared_exon = b"ATGGCTGCTGCTGTGGCTGCTAAAATGCTGCTG".to_vec(); // 33 bp (11 codons): codon 5=V(GTG at +12..+15), AAAA at +21..+25
+    while shared_exon.len() < 117 {
+        shared_exon.extend_from_slice(b"GCT");
+    }
+    shared_exon.extend_from_slice(b"TAA");
+    chr1[3300..3420].copy_from_slice(&shared_exon);
+
+    let targets = vec![
+        TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1001,
+            end_1based: 1600,
+            gene_name: "NGAP".into(),
+        },
+        TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 3001,
+            end_1based: 3420,
+            gene_name: "BRAF_SIM".into(),
+        },
+    ];
+    let sidx_path = dir.path().join("reg.sidx");
+    build_index_from_memory(
+        &[("chr1".into(), chr1.clone())],
+        &targets,
+        &sidx_path,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx_path).unwrap();
+
+    // Verify N bases are preserved as 'N', NOT converted to 'A'
+    for pos in 1250..=1261u32 {
+        assert_eq!(
+            idx.ref_base_at(0, pos),
+            Some(b'N'),
+            "Reference N at chr1:{pos} must remain 'N' in .sidx"
+        );
+    }
+    let t0_seq = idx.target_sequence(0);
+    let t0_start = idx.targets()[0].padded_start;
+    assert_eq!(t0_seq[(1250 - t0_start) as usize], b'N');
+    let mut slice_buf = Vec::new();
+    idx.unpack_target_slice(0, 1248 - t0_start, 20, &mut slice_buf);
+    assert_eq!(&slice_buf[2..14], b"NNNNNNNNNNNN");
+
+    // 2. MANE_Select strictly beats longer Ensembl_canonical (even when tags are on `transcript` line!)
+    let gtf_path = dir.path().join("mane.gtf");
+    {
+        let mut g = File::create(&gtf_path).unwrap();
+        // Longer isoform (806-aa analogue): tagged Ensembl_canonical on transcript line
+        writeln!(g, "chr1\tT\ttranscript\t3001\t3420\t.\t+\t.\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_LONG\"; tag \"Ensembl_canonical\";").unwrap();
+        writeln!(g, "chr1\tT\texon\t3001\t3120\t.\t+\t.\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_LONG\";").unwrap();
+        writeln!(g, "chr1\tT\tCDS\t3001\t3120\t.\t+\t0\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_LONG\";").unwrap();
+        writeln!(g, "chr1\tT\texon\t3301\t3420\t.\t+\t.\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_LONG\";").unwrap();
+        writeln!(g, "chr1\tT\tCDS\t3301\t3420\t.\t+\t0\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_LONG\";").unwrap();
+        // Clinical MANE_Select isoform (766-aa analogue): shorter CDS, tagged MANE_Select on transcript line
+        writeln!(g, "chr1\tT\ttranscript\t3301\t3420\t.\t+\t.\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_MANE\"; tag \"MANE_Select\";").unwrap();
+        writeln!(g, "chr1\tT\texon\t3301\t3420\t.\t+\t.\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_MANE\";").unwrap();
+        writeln!(g, "chr1\tT\tCDS\t3301\t3420\t.\t+\t0\tgene_id \"G\"; gene_name \"BRAF_SIM\"; transcript_id \"ENST_MANE\";").unwrap();
+    }
+    let orf = OrfAnnotator::from_gtf(&gtf_path, &idx).unwrap();
+    let ann_v = orf.annotate(0, 3314, b"T", b"A");
+    assert_eq!(ann_v.transcript_id, "ENST_MANE", "MANE_Select must beat longer Ensembl_canonical!");
+    assert_eq!(ann_v.hgvsp, "p.V5E", "Expected MANE_Select p.V5E (not p.V45E)");
+    // HGVS 3'-rule dup on homopolymer AAAA insertion at 3321 (T -> TA inside TAAAA)
+    let ann_dup = orf.annotate(0, 3321, b"T", b"TA");
+    assert!(
+        ann_dup.hgvsc.ends_with("dup"),
+        "Homopolymer insertion should use HGVS 3'-shifted dup notation, got {}",
+        ann_dup.hgvsc
+    );
+    // Transcript overrun deletion must NOT be labeled Missense
+    let ann_overrun = orf.annotate(0, 3415, b"GCTGCTTAAXXXXXX", b"G");
+    assert_ne!(ann_overrun.consequence, CodingConsequence::Missense);
+
+    // 3. Short-mate rescue: R2 trimmed below k=17 must still rescue good R1 as SingleMapped!
+    let mut scratch = AlignScratch::default();
+    let r1_good = &chr1[3300..3400];
+    let r2_short = b"GGGG";
+    let outcome = align_paired_reads(&idx, r1_good, r2_short, &AlignConfig::default(), &mut scratch);
+    assert!(
+        matches!(outcome, PairedAlignOutcome::SingleMapped { r1: Some(_), r2: None }),
+        "Expected SingleMapped rescue of R1 when R2 < k, got {outcome:?}"
+    );
+
+    // 4. MSI scanner skips >60 bp homopolymer cleanly (no truncated mid-run 60-bp hit!)
+    let mut long_hp = b"CGTACGTACGTACGTACGTACGTACGTA".to_vec();
+    long_hp.extend_from_slice(&[b'A'; 75]);
+    long_hp.extend_from_slice(b"CGTACGTACGTACGTACGTACGTACGTA");
+    let msi_hits = find_microsatellites_in_seq(&long_hp, 10);
+    assert!(
+        msi_hits.is_empty(),
+        "75-bp homopolymer must be skipped entirely (no truncated mid-run locus), got {msi_hits:?}"
+    );
+
+    // 5. FASTQ R1/R2 read-name desync detection (Separate + Interleaved)
+    let bad_r1 = dir.path().join("bad_r1.fq");
+    let bad_r2 = dir.path().join("bad_r2.fq");
+    std::fs::write(&bad_r1, "@readA/1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    std::fs::write(&bad_r2, "@readB/2\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    let mut p_sep = PairedFastqReader::open_separate(&bad_r1, &bad_r2, UmiMode::None).unwrap();
+    let mut chunk = PairedQualChunk::with_capacity(8, false);
+    assert!(
+        p_sep.fill_chunk(&mut chunk, 0, 8).is_err(),
+        "Desynchronized Separate R1/R2 read names must error"
+    );
+    let bad_ilv = dir.path().join("bad_ilv.fq");
+    std::fs::write(
+        &bad_ilv,
+        "@readA 1:N:0\nACGTACGT\n+\nIIIIIIII\n@readB 2:N:0\nACGTACGT\n+\nIIIIIIII\n",
+    )
+    .unwrap();
+    let mut p_ilv = PairedFastqReader::open_interleaved(&bad_ilv, UmiMode::None).unwrap();
+    assert!(
+        p_ilv.fill_chunk(&mut chunk, 0, 8).is_err(),
+        "Desynchronized Interleaved R1/R2 read names must error"
+    );
+
+    // 6. Rare gnomAD AF prior must never be lower than novel coalescent theta prior
+    let (_, _, _, qual_novel) = compute_diploid_gt(20, 6, 30.0, 0.0);
+    let (_, _, _, qual_rare_gnomad) = compute_diploid_gt(20, 6, 30.0, 1e-4);
+    assert!(
+        qual_rare_gnomad + 1e-6 >= qual_novel,
+        "Rare gnomAD variant (QUAL={qual_rare_gnomad:.2}) must not be penalized below novel (QUAL={qual_novel:.2})"
+    );
+
+    // 7. Germline TMB emits NA
+    let tmb_na = TmbReport {
+        applicable: false,
+        callable_core_bp: 1_000_000,
+        callable_mb: 1.0,
+        ..TmbReport::default()
+    };
+    let tmb_path = dir.path().join("germ.tmb.tsv");
+    write_tmb_tsv(&tmb_path, &tmb_na).unwrap();
+    let tmb_s = std::fs::read_to_string(&tmb_path).unwrap();
+    assert!(tmb_s.contains("\tNA\tNA\tNA\tNA"), "Expected NA for germline TMB:\n{tmb_s}");
 }

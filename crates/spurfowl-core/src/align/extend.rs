@@ -10,7 +10,7 @@
 
 use crate::align::seed::{
     boost_paired_decoy_intersection, boost_paired_target_intersection, collect_decoy_seeds,
-    collect_target_seeds, SeedCandidate, SeedScratch,
+    collect_target_seeds, has_decoy_seed_cluster, SeedCandidate, SeedScratch,
 };
 use crate::align::{
     compute_mapq, AlignConfig, CigarOp, PairedAlignOutcome, ReadAlignment, SingleAlignOutcome,
@@ -105,10 +105,11 @@ fn extend_ungapped(q: &[u8], r: &[u8], q_in_r: i32, cfg: &AlignConfig) -> Option
 
     // Fast path for full-length contained reads (~70-85% of clean WES reads):
     // 1) Exact match via SIMD memcmp (`q == r_aln`) when no 'N' bases are present.
-    // 2) Single-pass mismatch count when `mm <= 2` and clipping provably cannot beat full-length.
+    // 2) 8-byte `u64` XOR scan when `mm <= 2` and clipping provably cannot beat full-length.
     if q_start == 0 && ov == q.len() && cfg.match_score > 0 && cfg.mismatch_penalty >= cfg.clip_penalty {
         let r_aln = &r[r_start..r_start + ov];
-        if q == r_aln && !q.contains(&b'N') {
+        let q_has_n = memchr::memchr(b'N', q).is_some();
+        if !q_has_n && q == r_aln {
             let mut cigar = SmallVec::new();
             cigar.push(CigarOp::Match(ov as u16));
             return Some(LinearHit {
@@ -122,47 +123,69 @@ fn extend_ungapped(q: &[u8], r: &[u8], q_in_r: i32, cfg: &AlignConfig) -> Option
                 cigar,
             });
         }
-        let mut mm = 0u16;
-        let mut has_n = false;
-        let mut first_mm = usize::MAX;
-        let mut last_mm = 0usize;
-        for (i, (&qb, &rb)) in q.iter().zip(r_aln.iter()).enumerate() {
-            if qb != rb {
-                if qb == b'N' || rb == b'N' {
-                    has_n = true;
-                    break;
+        if !q_has_n && memchr::memchr(b'N', r_aln).is_none() {
+            let mut mm = 0u16;
+            let mut first_mm = usize::MAX;
+            let mut last_mm = 0usize;
+            let mut off = 0usize;
+            while off + 8 <= ov {
+                let qw = u64::from_le_bytes(q[off..off + 8].try_into().unwrap());
+                let rw = u64::from_le_bytes(r_aln[off..off + 8].try_into().unwrap());
+                let mut diff = qw ^ rw;
+                if diff != 0 {
+                    while diff != 0 {
+                        let byte_i = (diff.trailing_zeros() >> 3) as usize;
+                        let pos = off + byte_i;
+                        mm += 1;
+                        if first_mm == usize::MAX {
+                            first_mm = pos;
+                        }
+                        last_mm = pos;
+                        if mm > 2 {
+                            break;
+                        }
+                        diff &= !(0xFFu64 << (byte_i * 8));
+                    }
+                    if mm > 2 {
+                        break;
+                    }
                 }
-                mm += 1;
-                if first_mm == usize::MAX {
-                    first_mm = i;
-                }
-                last_mm = i;
-                if mm > 2 {
-                    break;
-                }
-            } else if qb == b'N' {
-                has_n = true;
-                break;
+                off += 8;
             }
-        }
-        if !has_n
-            && (mm <= 1
-                || (mm == 2 && first_mm >= 3 && last_mm + 3 < ov && last_mm - first_mm >= 4))
-        {
-            let score = ((ov - mm as usize) as i32) * cfg.match_score + (mm as i32) * cfg.mismatch_penalty;
-            if score > 0 {
-                let mut cigar = SmallVec::new();
-                cigar.push(CigarOp::Match(ov as u16));
-                return Some(LinearHit {
-                    score,
-                    ref_start: r_start,
-                    ref_len: ov,
-                    mismatches: mm,
-                    indels: 0,
-                    left_clip: 0,
-                    right_clip: 0,
-                    cigar,
-                });
+            if mm <= 2 {
+                while off < ov {
+                    if q[off] != r_aln[off] {
+                        mm += 1;
+                        if first_mm == usize::MAX {
+                            first_mm = off;
+                        }
+                        last_mm = off;
+                        if mm > 2 {
+                            break;
+                        }
+                    }
+                    off += 1;
+                }
+            }
+            if mm <= 1
+                || (mm == 2 && first_mm >= 3 && last_mm + 3 < ov && last_mm - first_mm >= 4)
+            {
+                let score =
+                    ((ov - mm as usize) as i32) * cfg.match_score + (mm as i32) * cfg.mismatch_penalty;
+                if score > 0 {
+                    let mut cigar = SmallVec::new();
+                    cigar.push(CigarOp::Match(ov as u16));
+                    return Some(LinearHit {
+                        score,
+                        ref_start: r_start,
+                        ref_len: ov,
+                        mismatches: mm,
+                        indels: 0,
+                        left_clip: 0,
+                        right_clip: 0,
+                        cigar,
+                    });
+                }
             }
         }
     }
@@ -214,7 +237,7 @@ fn extend_ungapped(q: &[u8], r: &[u8], q_in_r: i32, cfg: &AlignConfig) -> Option
         let qb = q[q_start + i];
         let rb = r[r_start + i];
         if qb != b'N' && rb != b'N' && qb != rb {
-            mismatches += 1;
+            mismatches = mismatches.saturating_add(1);
         }
     }
     let left_clip = (q_start + best_s) as u16;
@@ -291,7 +314,9 @@ fn extend_banded_gotoh(
         && q.len() <= 512
         && r.len() <= 1024
         && cfg.match_score >= 0
+        && cfg.match_score <= 1000
         && cfg.mismatch_penalty <= 0
+        && cfg.mismatch_penalty >= -1000
         && cfg.gap_open <= 0
         && cfg.gap_open >= -1000
         && cfg.gap_extend <= 0
@@ -299,6 +324,7 @@ fn extend_banded_gotoh(
         && cfg.gap_extend >= cfg.gap_open
         && cfg.clip_penalty >= -1000
         && cfg.ambig_score.abs() <= 1000
+        && cfg.ambig_score <= cfg.match_score
         && ((q.len() + r.len()) as i32) * cfg.match_score.max(-cfg.mismatch_penalty) <= 10_000;
 
     if fits_ks_i16 {
@@ -322,6 +348,7 @@ fn extend_banded_gotoh(
 /// - `const HAS_N: bool`, `const SCORE_ONLY: bool`, and const `(BAND, WIDTH, PAD, BUF)` specialization
 /// - Branchless contiguous `b_lo..b_hi` inner slice loops (auto-vectorizable to NEON/AVX2 `i16`)
 /// - Self-padded Kogge-Stone horizontal `E` prefix-max (zero heap allocations in DP loop).
+#[allow(clippy::needless_range_loop)]
 fn extend_banded_gotoh_i16_ks<
     const HAS_N: bool,
     const SCORE_ONLY: bool,
@@ -360,13 +387,15 @@ fn extend_banded_gotoh_i16_ks<
         }
     }
 
-    let mut h_prev = [NEG_INF_I16; WIDTH];
-    let mut f_prev = [NEG_INF_I16; WIDTH];
-    let mut h_cur = [NEG_INF_I16; WIDTH];
-    let mut f_cur = [NEG_INF_I16; WIDTH];
+    // Pad H/F buffers to `BUF` (`PAD + WIDTH >= WIDTH + 1`) so index `WIDTH` is always a
+    // `NEG_INF_I16` sentinel, eliminating `if b + 1 < WIDTH` branches so LLVM vectorizes Step 1.
+    let mut h_prev = [NEG_INF_I16; BUF];
+    let mut f_prev = [NEG_INF_I16; BUF];
+    let mut h_cur = [NEG_INF_I16; BUF];
+    let mut f_cur = [NEG_INF_I16; BUF];
 
     // Row 0: free start anywhere along reference
-    for (b, slot) in h_prev.iter_mut().enumerate() {
+    for (b, slot) in h_prev[..WIDTH].iter_mut().enumerate() {
         let j = diag_offset + (b as i32 - BAND as i32);
         if j >= 0 && j <= rlen as i32 {
             *slot = 0;
@@ -380,6 +409,7 @@ fn extend_banded_gotoh_i16_ks<
     // Self-padded Kogge-Stone buffer `[0..BUF]` where `BUF == PAD + WIDTH`
     let mut ks_e = [NEG_INF_I16; BUF];
     let mut ks_tmp = [NEG_INF_I16; BUF];
+    let mut e_open = [NEG_INF_I16; WIDTH];
     let mut h_no_e = [NEG_INF_I16; WIDTH];
     let mut tb_pre = [0u8; WIDTH];
 
@@ -392,189 +422,373 @@ fn extend_banded_gotoh_i16_ks<
         // Compute valid contiguous band range `b_lo..b_hi` ONCE per row (zero branches in inner loop!)
         let b_lo = (1 - base_j).clamp(0, WIDTH as i32) as usize;
         let b_hi = (rlen as i32 - base_j + 1).clamp(0, WIDTH as i32) as usize;
-        if b_lo >= b_hi {
-            h_prev.fill(NEG_INF_I16);
-            f_prev.fill(NEG_INF_I16);
-            if !SCORE_ONLY {
-                dp_tb[row_off..row_off + WIDTH].fill(0);
-            }
-            continue;
-        }
-        if b_lo > 0 {
-            h_no_e[..b_lo].fill(NEG_INF_I16);
-            f_cur[..b_lo].fill(NEG_INF_I16);
-            if !SCORE_ONLY {
-                tb_pre[..b_lo].fill(0);
-            }
-        }
-        if b_hi < WIDTH {
-            h_no_e[b_hi..].fill(NEG_INF_I16);
-            f_cur[b_hi..].fill(NEG_INF_I16);
-            if !SCORE_ONLY {
-                tb_pre[b_hi..].fill(0);
-            }
-        }
-
-        // Step 1: branchless vectorizable diagonal (H_diag) + vertical insertion (F) + local restart
-        let r_start = (base_j + b_lo as i32 - 1) as usize;
-        let r_slice = &r[r_start..r_start + (b_hi - b_lo)];
-        if i > 1 {
-            for (k, &rb) in r_slice.iter().enumerate() {
-                let b = b_lo + k;
-                let sub = if HAS_N && (qb == b'N' || rb == b'N') {
-                    ambig_sc
-                } else if qb == rb {
-                    match_sc
-                } else {
-                    mm_pen
-                };
-                let h_diag = h_prev[b].saturating_add(sub).max(NEG_INF_I16);
-                let (f_val, f_ext_bit) = if b + 1 < WIDTH {
-                    let open = h_prev[b + 1].saturating_add(gap_oe).max(NEG_INF_I16);
-                    let ext = f_prev[b + 1].saturating_add(gap_e).max(NEG_INF_I16);
-                    if ext >= open {
-                        (ext, 1u8 << 3)
-                    } else {
-                        (open, 0u8)
-                    }
-                } else {
-                    (NEG_INF_I16, 0u8)
-                };
-                f_cur[b] = f_val;
-                let local_start = restart_pen.saturating_add(sub);
-                if SCORE_ONLY {
-                    h_no_e[b] = h_diag.max(f_val).max(local_start);
-                } else {
-                    let mut val = h_diag;
-                    let mut src = 1u8;
-                    if f_val > val {
-                        val = f_val;
-                        src = 2u8;
-                    }
-                    if local_start > val {
-                        val = local_start;
-                        src = 0u8;
-                    }
-                    h_no_e[b] = val;
-                    tb_pre[b] = src | f_ext_bit;
-                }
-            }
-        } else {
-            for (k, &rb) in r_slice.iter().enumerate() {
-                let b = b_lo + k;
-                let sub = if HAS_N && (qb == b'N' || rb == b'N') {
-                    ambig_sc
-                } else if qb == rb {
-                    match_sc
-                } else {
-                    mm_pen
-                };
-                let h_diag = h_prev[b].saturating_add(sub).max(NEG_INF_I16);
-                f_cur[b] = NEG_INF_I16;
-                if SCORE_ONLY {
-                    h_no_e[b] = h_diag.max(sub);
-                } else {
-                    let (val, src) = if sub > h_diag { (sub, 0u8) } else { (h_diag, 1u8) };
-                    h_no_e[b] = val;
-                    tb_pre[b] = src;
-                }
-            }
-        }
-
-        // Step 2: Self-padded Kogge-Stone horizontal E prefix-max (vectorized i16 SIMD!)
-        ks_e[..PAD + 1].fill(NEG_INF_I16);
-        let e_lo = b_lo.max(1);
-        for b in 1..e_lo {
-            ks_e[PAD + b] = NEG_INF_I16;
-        }
-        for b in e_lo..b_hi {
-            ks_e[PAD + b] = h_no_e[b - 1].saturating_add(gap_oe).max(NEG_INF_I16);
-        }
-        for b in b_hi..WIDTH {
-            ks_e[PAD + b] = NEG_INF_I16;
-        }
-        // Shift 1
-        for k in PAD..BUF {
-            ks_tmp[k] = ks_e[k].max(ks_e[k - 1].saturating_add(g1));
-        }
-        // Shift 2
-        for k in PAD..BUF {
-            ks_e[k] = ks_tmp[k].max(ks_tmp[k - 2].saturating_add(g2));
-        }
-        // Shift 4
-        for k in PAD..BUF {
-            ks_tmp[k] = ks_e[k].max(ks_e[k - 4].saturating_add(g4));
-        }
-        // Shift 8
-        for k in PAD..BUF {
-            ks_e[k] = ks_tmp[k].max(ks_tmp[k - 8].saturating_add(g8));
-        }
-        if BAND > 8 {
-            // Shift 16
-            for k in PAD..BUF {
-                ks_tmp[k] = ks_e[k].max(ks_e[k - 16].saturating_add(g16));
-            }
-            // Shift 32 (propagates full 63-cell distance >= WIDTH=49)
-            for k in PAD..BUF {
-                ks_e[k] = ks_tmp[k].max(ks_tmp[k - 32].saturating_add(g32));
-            }
-        } else {
-            // Shift 16 completes exact propagation for WIDTH=17 (`<= 31`)
-            for k in PAD..BUF {
-                ks_tmp[k] = ks_e[k].max(ks_e[k - 16].saturating_add(g16));
-            }
-            ks_e[PAD..BUF].copy_from_slice(&ks_tmp[PAD..BUF]);
-        }
-
-        // Step 3: Merge E into H, record traceback bits (skipped in SCORE_ONLY!), and update best endpoint
         let end_clip_pen = if i == qlen { 0i32 } else { cfg.clip_penalty };
-        if b_lo > 0 {
-            h_cur[..b_lo].fill(NEG_INF_I16);
-        }
-        if b_hi < WIDTH {
-            h_cur[b_hi..].fill(NEG_INF_I16);
-        }
-        if SCORE_ONLY {
-            for b in b_lo..b_hi {
-                let best = ks_e[PAD + b].max(h_no_e[b]);
-                h_cur[b] = best;
-                let end_sc = (best as i32) + end_clip_pen;
-                if end_sc > best_score {
-                    best_score = end_sc;
-                    best_i = i;
-                    best_j = (base_j + b as i32) as usize;
+        let mut row_max = NEG_INF_I16;
+
+        if b_lo == 0 && b_hi == WIDTH {
+            // ~95% interior fast-path with compile-time-constant `0..WIDTH` loops:
+            // lets LLVM see exact `WIDTH = 17 / 49`, deleting dead 32-wide loops and emitting
+            // full `.8h` NEON vectors in Step 1 and Step 3 with zero boundary-fill branches!
+            let r_start = (base_j - 1) as usize;
+            let r_slice = &r[r_start..r_start + WIDTH];
+            if i > 1 {
+                let hp0 = &h_prev[..WIDTH];
+                let hp1 = &h_prev[1..WIDTH + 1];
+                let fp1 = &f_prev[1..WIDTH + 1];
+                let fc = &mut f_cur[..WIDTH];
+                let hne = &mut h_no_e[..WIDTH];
+                let tbp = &mut tb_pre[..WIDTH];
+                for k in 0..WIDTH {
+                    let rb = r_slice[k];
+                    let sub = if HAS_N && (qb == b'N' || rb == b'N') {
+                        ambig_sc
+                    } else if qb == rb {
+                        match_sc
+                    } else {
+                        mm_pen
+                    };
+                    let h_diag = (hp0[k] + sub).max(NEG_INF_I16);
+                    let open = (hp1[k] + gap_oe).max(NEG_INF_I16);
+                    let ext = (fp1[k] + gap_e).max(NEG_INF_I16);
+                    let f_val = open.max(ext);
+                    fc[k] = f_val;
+                    let local_start = restart_pen + sub;
+                    if SCORE_ONLY {
+                        hne[k] = h_diag.max(f_val).max(local_start);
+                    } else {
+                        let f_ext_bit = if ext >= open && ext > NEG_INF_I16 {
+                            1u8 << 3
+                        } else {
+                            0u8
+                        };
+                        let mut val = h_diag;
+                        let mut src = 1u8;
+                        if f_val > val {
+                            val = f_val;
+                            src = 2u8;
+                        }
+                        if local_start > val {
+                            val = local_start;
+                            src = 0u8;
+                        }
+                        hne[k] = val;
+                        tbp[k] = src | f_ext_bit;
+                    }
+                }
+            } else {
+                let hp0 = &h_prev[..WIDTH];
+                let fc = &mut f_cur[..WIDTH];
+                let hne = &mut h_no_e[..WIDTH];
+                let tbp = &mut tb_pre[..WIDTH];
+                for k in 0..WIDTH {
+                    let rb = r_slice[k];
+                    let sub = if HAS_N && (qb == b'N' || rb == b'N') {
+                        ambig_sc
+                    } else if qb == rb {
+                        match_sc
+                    } else {
+                        mm_pen
+                    };
+                    let h_diag = (hp0[k] + sub).max(NEG_INF_I16);
+                    fc[k] = NEG_INF_I16;
+                    if SCORE_ONLY {
+                        hne[k] = h_diag.max(sub);
+                    } else {
+                        let (val, src) = if sub > h_diag { (sub, 0u8) } else { (h_diag, 1u8) };
+                        hne[k] = val;
+                        tbp[k] = src;
+                    }
+                }
+            }
+
+            // Step 2: Self-padded Kogge-Stone horizontal E prefix-max
+            ks_e[..PAD + 1].fill(NEG_INF_I16);
+            if !SCORE_ONLY {
+                e_open[0] = NEG_INF_I16;
+            }
+            for b in 1..WIDTH {
+                let v = (h_no_e[b - 1] + gap_oe).max(NEG_INF_I16);
+                if !SCORE_ONLY {
+                    e_open[b] = v;
+                }
+                ks_e[PAD + b] = v;
+            }
+            for k in PAD..BUF {
+                ks_tmp[k] = ks_e[k].max(ks_e[k - 1].saturating_add(g1));
+            }
+            for k in PAD..BUF {
+                ks_e[k] = ks_tmp[k].max(ks_tmp[k - 2].saturating_add(g2));
+            }
+            for k in PAD..BUF {
+                ks_tmp[k] = ks_e[k].max(ks_e[k - 4].saturating_add(g4));
+            }
+            for k in PAD..BUF {
+                ks_e[k] = ks_tmp[k].max(ks_tmp[k - 8].saturating_add(g8));
+            }
+            if BAND > 8 {
+                for k in PAD..BUF {
+                    ks_tmp[k] = ks_e[k].max(ks_e[k - 16].saturating_add(g16));
+                }
+                for k in PAD..BUF {
+                    ks_e[k] = ks_tmp[k].max(ks_tmp[k - 32].saturating_add(g32));
+                }
+            }
+
+            // Step 3: Constant-width NEON `.8h` merge of E into H + row_max
+            if SCORE_ONLY {
+                let hc = &mut h_cur[..WIDTH];
+                let ke = &ks_e[PAD..BUF];
+                let hne = &h_no_e[..WIDTH];
+                for k in 0..WIDTH {
+                    let best = ke[k].max(hne[k]);
+                    hc[k] = best;
+                    row_max = row_max.max(best);
+                }
+            } else {
+                let tbr = &mut dp_tb[row_off..row_off + WIDTH];
+                let hc = &mut h_cur[..WIDTH];
+                let ke = &ks_e[PAD..BUF];
+                let eo = &e_open[..WIDTH];
+                let hne = &h_no_e[..WIDTH];
+                let tbp = &tb_pre[..WIDTH];
+                for k in 0..WIDTH {
+                    let e_val = ke[k];
+                    let e_ext_bit = if e_val > eo[k] { 1u8 << 2 } else { 0u8 };
+                    let use_e = e_val > hne[k];
+                    let best = if use_e { e_val } else { hne[k] };
+                    let tb_byte = if use_e {
+                        3u8 | e_ext_bit | (tbp[k] & (1u8 << 3))
+                    } else {
+                        tbp[k] | e_ext_bit
+                    };
+                    hc[k] = best;
+                    tbr[k] = tb_byte;
+                    row_max = row_max.max(best);
+                }
+            }
+            let row_end_sc = (row_max as i32) + end_clip_pen;
+            if row_end_sc > best_score {
+                for (k, &v) in h_cur[..WIDTH].iter().enumerate() {
+                    if v == row_max {
+                        best_score = row_end_sc;
+                        best_i = i;
+                        best_j = (base_j + k as i32) as usize;
+                        break;
+                    }
                 }
             }
         } else {
-            let tb_row = &mut dp_tb[row_off..row_off + WIDTH];
+            if b_lo >= b_hi {
+                h_prev[..WIDTH].fill(NEG_INF_I16);
+                f_prev[..WIDTH].fill(NEG_INF_I16);
+                if !SCORE_ONLY {
+                    dp_tb[row_off..row_off + WIDTH].fill(0);
+                }
+                let rem = (qlen - i) as i32;
+                if rem > 0 {
+                    let max_future = cfg.clip_penalty + rem * cfg.match_score;
+                    if max_future <= best_score || (best_score < min_score && max_future < min_score) {
+                        break;
+                    }
+                }
+                continue;
+            }
             if b_lo > 0 {
-                tb_row[..b_lo].fill(0);
+                h_no_e[..b_lo].fill(NEG_INF_I16);
+                f_cur[..b_lo].fill(NEG_INF_I16);
+                if !SCORE_ONLY {
+                    tb_pre[..b_lo].fill(0);
+                }
             }
             if b_hi < WIDTH {
-                tb_row[b_hi..].fill(0);
-            }
-            for b in b_lo..b_hi {
-                let e_val = ks_e[PAD + b];
-                let open_from_left = if b > 0 {
-                    h_no_e[b - 1].saturating_add(gap_oe).max(NEG_INF_I16)
-                } else {
-                    NEG_INF_I16
-                };
-                let e_ext_bit = if e_val > open_from_left { 1u8 << 2 } else { 0u8 };
-                let (best, tb_byte) = if e_val > h_no_e[b] {
-                    (e_val, 3u8 | e_ext_bit | (tb_pre[b] & (1u8 << 3)))
-                } else {
-                    (h_no_e[b], tb_pre[b] | e_ext_bit)
-                };
-                h_cur[b] = best;
-                tb_row[b] = tb_byte;
-
-                let end_sc = (best as i32) + end_clip_pen;
-                if end_sc > best_score {
-                    best_score = end_sc;
-                    best_i = i;
-                    best_j = (base_j + b as i32) as usize;
+                h_no_e[b_hi..WIDTH].fill(NEG_INF_I16);
+                f_cur[b_hi..WIDTH].fill(NEG_INF_I16);
+                if !SCORE_ONLY {
+                    tb_pre[b_hi..WIDTH].fill(0);
                 }
+            }
+
+            let len = b_hi - b_lo;
+            let r_start = (base_j + b_lo as i32 - 1) as usize;
+            let r_slice = &r[r_start..r_start + len];
+            let hp0 = &h_prev[b_lo..b_hi];
+            let fc = &mut f_cur[b_lo..b_hi];
+            let hne = &mut h_no_e[b_lo..b_hi];
+            let tbp = &mut tb_pre[b_lo..b_hi];
+            if i > 1 {
+                let hp1 = &h_prev[b_lo + 1..b_hi + 1];
+                let fp1 = &f_prev[b_lo + 1..b_hi + 1];
+                for k in 0..len {
+                    let rb = r_slice[k];
+                    let sub = if HAS_N && (qb == b'N' || rb == b'N') {
+                        ambig_sc
+                    } else if qb == rb {
+                        match_sc
+                    } else {
+                        mm_pen
+                    };
+                    let h_diag = (hp0[k] + sub).max(NEG_INF_I16);
+                    let open = (hp1[k] + gap_oe).max(NEG_INF_I16);
+                    let ext = (fp1[k] + gap_e).max(NEG_INF_I16);
+                    let f_val = open.max(ext);
+                    fc[k] = f_val;
+                    let local_start = restart_pen + sub;
+                    if SCORE_ONLY {
+                        hne[k] = h_diag.max(f_val).max(local_start);
+                    } else {
+                        let f_ext_bit = if ext >= open && ext > NEG_INF_I16 {
+                            1u8 << 3
+                        } else {
+                            0u8
+                        };
+                        let mut val = h_diag;
+                        let mut src = 1u8;
+                        if f_val > val {
+                            val = f_val;
+                            src = 2u8;
+                        }
+                        if local_start > val {
+                            val = local_start;
+                            src = 0u8;
+                        }
+                        hne[k] = val;
+                        tbp[k] = src | f_ext_bit;
+                    }
+                }
+            } else {
+                for k in 0..len {
+                    let rb = r_slice[k];
+                    let sub = if HAS_N && (qb == b'N' || rb == b'N') {
+                        ambig_sc
+                    } else if qb == rb {
+                        match_sc
+                    } else {
+                        mm_pen
+                    };
+                    let h_diag = (hp0[k] + sub).max(NEG_INF_I16);
+                    fc[k] = NEG_INF_I16;
+                    if SCORE_ONLY {
+                        hne[k] = h_diag.max(sub);
+                    } else {
+                        let (val, src) = if sub > h_diag { (sub, 0u8) } else { (h_diag, 1u8) };
+                        hne[k] = val;
+                        tbp[k] = src;
+                    }
+                }
+            }
+
+            ks_e[..PAD + 1].fill(NEG_INF_I16);
+            let e_lo = b_lo.max(1);
+            if !SCORE_ONLY {
+                e_open[0] = NEG_INF_I16;
+                if e_lo > 1 {
+                    e_open[1..e_lo].fill(NEG_INF_I16);
+                }
+                if b_hi < WIDTH {
+                    e_open[b_hi..WIDTH].fill(NEG_INF_I16);
+                }
+            }
+            if e_lo > 1 {
+                ks_e[PAD + 1..PAD + e_lo].fill(NEG_INF_I16);
+            }
+            for b in e_lo..b_hi {
+                let v = (h_no_e[b - 1] + gap_oe).max(NEG_INF_I16);
+                if !SCORE_ONLY {
+                    e_open[b] = v;
+                }
+                ks_e[PAD + b] = v;
+            }
+            if b_hi < WIDTH {
+                ks_e[PAD + b_hi..BUF].fill(NEG_INF_I16);
+            }
+            for k in PAD..BUF {
+                ks_tmp[k] = ks_e[k].max(ks_e[k - 1].saturating_add(g1));
+            }
+            for k in PAD..BUF {
+                ks_e[k] = ks_tmp[k].max(ks_tmp[k - 2].saturating_add(g2));
+            }
+            for k in PAD..BUF {
+                ks_tmp[k] = ks_e[k].max(ks_e[k - 4].saturating_add(g4));
+            }
+            for k in PAD..BUF {
+                ks_e[k] = ks_tmp[k].max(ks_tmp[k - 8].saturating_add(g8));
+            }
+            if BAND > 8 {
+                for k in PAD..BUF {
+                    ks_tmp[k] = ks_e[k].max(ks_e[k - 16].saturating_add(g16));
+                }
+                for k in PAD..BUF {
+                    ks_e[k] = ks_tmp[k].max(ks_tmp[k - 32].saturating_add(g32));
+                }
+            }
+
+            if b_lo > 0 {
+                h_cur[..b_lo].fill(NEG_INF_I16);
+            }
+            if b_hi < WIDTH {
+                h_cur[b_hi..WIDTH].fill(NEG_INF_I16);
+            }
+            if SCORE_ONLY {
+                let hc = &mut h_cur[b_lo..b_hi];
+                let ke = &ks_e[PAD + b_lo..PAD + b_hi];
+                let hne = &h_no_e[b_lo..b_hi];
+                for k in 0..len {
+                    let best = ke[k].max(hne[k]);
+                    hc[k] = best;
+                    row_max = row_max.max(best);
+                }
+            } else {
+                let tb_row = &mut dp_tb[row_off..row_off + WIDTH];
+                if b_lo > 0 {
+                    tb_row[..b_lo].fill(0);
+                }
+                if b_hi < WIDTH {
+                    tb_row[b_hi..WIDTH].fill(0);
+                }
+                let hc = &mut h_cur[b_lo..b_hi];
+                let ke = &ks_e[PAD + b_lo..PAD + b_hi];
+                let eo = &e_open[b_lo..b_hi];
+                let hne = &h_no_e[b_lo..b_hi];
+                let tbp = &tb_pre[b_lo..b_hi];
+                let tbr = &mut tb_row[b_lo..b_hi];
+                for k in 0..len {
+                    let e_val = ke[k];
+                    let e_ext_bit = if e_val > eo[k] { 1u8 << 2 } else { 0u8 };
+                    let use_e = e_val > hne[k];
+                    let best = if use_e { e_val } else { hne[k] };
+                    let tb_byte = if use_e {
+                        3u8 | e_ext_bit | (tbp[k] & (1u8 << 3))
+                    } else {
+                        tbp[k] | e_ext_bit
+                    };
+                    hc[k] = best;
+                    tbr[k] = tb_byte;
+                    row_max = row_max.max(best);
+                }
+            }
+            let row_end_sc = (row_max as i32) + end_clip_pen;
+            if row_end_sc > best_score {
+                // Left-to-right scan preserves exact strict-`>` leftmost tie-break
+                for (k, &v) in h_cur[b_lo..b_hi].iter().enumerate() {
+                    if v == row_max {
+                        best_score = row_end_sc;
+                        best_i = i;
+                        best_j = (base_j + (b_lo + k) as i32) as usize;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Exact, provably bit-identical upper-bound early exit:
+        // Any future alignment ending on row > i either extends from row i (<= row_max) or starts
+        // fresh (<= clip_penalty + match_score on row i+1), gaining at most `match_score` per
+        // remaining query base with `end_clip_pen == 0` on row qlen.
+        let rem = (qlen - i) as i32;
+        if rem > 0 {
+            let max_future = (row_max as i32).max(cfg.clip_penalty) + rem * cfg.match_score;
+            if max_future <= best_score || (best_score < min_score && max_future < min_score) {
+                break;
             }
         }
 
@@ -920,6 +1134,7 @@ fn push_cigar(ops: &mut SmallVec<[CigarOp; 8]>, op: CigarOp) {
 fn score_candidate(
     idx: &MmapIndex,
     is_decoy: bool,
+    score_only: bool,
     cand: &SeedCandidate,
     q: &[u8],
     min_score: i32,
@@ -954,6 +1169,10 @@ fn score_candidate(
     let rel_diag = cand.diag - win_start as i32;
     let ungapped = extend_ungapped(q, ref_buf, rel_diag, cfg);
 
+    if ungapped.is_none() && !cand.has_diag_shift && !cand.pair_boosted {
+        return None;
+    }
+
     if let Some(ref u) = ungapped {
         // Provably optimal ungapped fast-path:
         // 1) <=1 mismatch with no internal clips (boundary clips at contig start/end cannot be
@@ -963,21 +1182,23 @@ fn score_candidate(
         if u.mismatches <= 1 && boundary_only_clip {
             return Some((win_start as u32 + u.ref_start as u32, u.clone()));
         }
-        // 2) <=4 mismatches with clean anchors and no diagonal shift (or <=2 mm).
-        if u.left_clip == 0 && u.right_clip == 0 {
+        // 2) <=4 mismatches with clean inner anchors and no diagonal shift (or <=2 mm),
+        //    including reads clipped only at a padded target contig boundary.
+        if boundary_only_clip && u.ref_len >= 16 {
             if u.mismatches <= 2 && !cand.has_diag_shift {
                 return Some((win_start as u32 + u.ref_start as u32, u.clone()));
             }
             if u.mismatches <= 4
                 && (!cand.has_diag_shift || u.mismatches <= 2)
-                && q.len() >= 16
-                && u.ref_start + q.len() <= ref_buf.len()
+                && (u.left_clip as usize) + u.ref_len <= q.len()
+                && u.ref_start + u.ref_len <= ref_buf.len()
             {
-                let r_aln = &ref_buf[u.ref_start..u.ref_start + q.len()];
-                let l_mm = q[..5].iter().zip(&r_aln[..5]).filter(|(a, b)| a != b).count();
-                let r_mm = q[q.len() - 5..]
+                let q_aln = &q[u.left_clip as usize..u.left_clip as usize + u.ref_len];
+                let r_aln = &ref_buf[u.ref_start..u.ref_start + u.ref_len];
+                let l_mm = q_aln[..5].iter().zip(&r_aln[..5]).filter(|(a, b)| a != b).count();
+                let r_mm = q_aln[u.ref_len - 5..]
                     .iter()
-                    .zip(&r_aln[q.len() - 5..])
+                    .zip(&r_aln[u.ref_len - 5..])
                     .filter(|(a, b)| a != b)
                     .count();
                 if l_mm <= 1 && r_mm <= 1 {
@@ -985,6 +1206,41 @@ fn score_candidate(
                 }
                 if is_decoy && !cand.has_diag_shift {
                     return Some((win_start as u32 + u.ref_start as u32, u.clone()));
+                }
+            }
+            // Guardrailed 5..=6 mismatch fast-path on full-length/boundary-only reads without
+            // diagonal shifts: require ref_len >= 60, <=1 mm in each outer 12-bp anchor (protects
+            // STR tip indels), and <=2 mm in every 12-bp sliding window (protects compensating
+            // delins/MNVs).
+            if u.mismatches > 4
+                && u.mismatches <= 6
+                && !cand.has_diag_shift
+                && u.ref_len >= 60
+                && (u.left_clip as usize) + u.ref_len <= q.len()
+                && u.ref_start + u.ref_len <= ref_buf.len()
+            {
+                let q_aln = &q[u.left_clip as usize..u.left_clip as usize + u.ref_len];
+                let r_aln = &ref_buf[u.ref_start..u.ref_start + u.ref_len];
+                let l_mm = q_aln[..12].iter().zip(&r_aln[..12]).filter(|(a, b)| a != b).count();
+                let r_mm = q_aln[u.ref_len - 12..]
+                    .iter()
+                    .zip(&r_aln[u.ref_len - 12..])
+                    .filter(|(a, b)| a != b)
+                    .count();
+                if l_mm <= 1 && r_mm <= 1 {
+                    let mut win_mm = l_mm;
+                    let mut dense = false;
+                    for i in 12..u.ref_len {
+                        win_mm += usize::from(q_aln[i] != r_aln[i]);
+                        win_mm -= usize::from(q_aln[i - 12] != r_aln[i - 12]);
+                        if win_mm >= 3 {
+                            dense = true;
+                            break;
+                        }
+                    }
+                    if !dense {
+                        return Some((win_start as u32 + u.ref_start as u32, u.clone()));
+                    }
                 }
             }
         }
@@ -1018,31 +1274,84 @@ fn score_candidate(
     }
 
     let gapped = {
-        let need_wide = cand.has_diag_shift;
+        let need_wide = cand.need_wide_band;
+        let dp_score_only = is_decoy || score_only;
         let dp_min = ungapped.as_ref().map(|u| u.score + 1).unwrap_or(min_score).max(min_score);
         let fast = extend_banded_gotoh(
-            q, ref_buf, rel_diag, need_wide, is_decoy, dp_min, cfg, dp_h, dp_prev_h, dp_f,
+            q, ref_buf, rel_diag, need_wide, dp_score_only, dp_min, cfg, dp_h, dp_prev_h, dp_f,
             dp_prev_f, dp_tb,
         );
-        // If fast ±8 band hit a clip/mismatches (or failed to improve a clipped/mismatched
-        // ungapped hit because the indel exceeds ±8 bp) on a strong target seed cluster,
-        // re-run with full ±24 band so 9..24 bp indels are captured cleanly in the CIGAR!
-        let needs_wide_retry = !is_decoy
-            && !need_wide
-            && cand.hit_count >= 4
-            && (fast
-                .as_ref()
-                .is_some_and(|h| h.left_clip >= 6 || h.right_clip >= 6 || h.mismatches >= 4)
-                || (fast.is_none()
-                    && ungapped
-                        .as_ref()
-                        .is_some_and(|u| u.left_clip >= 6 || u.right_clip >= 6 || u.mismatches >= 4)));
+        // Retry ±24 band only on strong target seed clusters when ±8 left a genuine *internal*
+        // non-adapter/non-polyG clip >=6 bp (not a contig-boundary overhang) or >=3 mismatches
+        // clustered in an outer 15-bp end. Pre-screen with zero-traceback `SCORE_ONLY` DP so
+        // non-improving retries skip `dp_tb` memset/packing!
+        let needs_wide_retry = if !dp_score_only && !need_wide && cand.hit_count >= 4 {
+            let check_hit = |h: &LinearHit, check_viability: bool| -> bool {
+                let int_l = if win_start + h.ref_start == 0 { 0 } else { h.left_clip };
+                let int_r = if win_start + h.ref_start + h.ref_len == contig_len {
+                    0
+                } else {
+                    h.right_clip
+                };
+                if check_viability {
+                    let matches = h.ref_len.saturating_sub(h.mismatches as usize);
+                    if matches * 100 < q.len() * 44 {
+                        return false;
+                    }
+                }
+                let l_retry = int_l >= 6
+                    && (cand.has_diag_shift || !is_non_indel_clip_tail(&q[..int_l as usize]));
+                let r_retry = int_r >= 6
+                    && (cand.has_diag_shift
+                        || !is_non_indel_clip_tail(&q[q.len() - int_r as usize..]));
+                if l_retry || r_retry {
+                    return true;
+                }
+                if h.mismatches >= 4
+                    && h.indels == 0
+                    && h.ref_len >= 30
+                    && (h.left_clip as usize) + h.ref_len <= q.len()
+                    && h.ref_start + h.ref_len <= ref_buf.len()
+                {
+                    let qa = &q[h.left_clip as usize..h.left_clip as usize + h.ref_len];
+                    let ra = &ref_buf[h.ref_start..h.ref_start + h.ref_len];
+                    let l_mm = qa[..15].iter().zip(&ra[..15]).filter(|(a, b)| a != b).count();
+                    if l_mm >= 3 {
+                        return true;
+                    }
+                    let r_mm = qa[h.ref_len - 15..]
+                        .iter()
+                        .zip(&ra[h.ref_len - 15..])
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    return r_mm >= 3;
+                }
+                false
+            };
+            match (&fast, &ungapped) {
+                (Some(h), _) => check_hit(h, false),
+                (None, Some(u)) => check_hit(u, true),
+                (None, None) => false,
+            }
+        } else {
+            false
+        };
         if needs_wide_retry {
-            extend_banded_gotoh(
-                q, ref_buf, rel_diag, true, false, dp_min, cfg, dp_h, dp_prev_h, dp_f, dp_prev_f,
-                dp_tb,
+            let wide_min = fast.as_ref().map(|h| h.score + 1).unwrap_or(dp_min);
+            if extend_banded_gotoh(
+                q, ref_buf, rel_diag, true, true, wide_min, cfg, dp_h, dp_prev_h, dp_f,
+                dp_prev_f, dp_tb,
             )
-            .or(fast)
+            .is_some()
+            {
+                extend_banded_gotoh(
+                    q, ref_buf, rel_diag, true, false, wide_min, cfg, dp_h, dp_prev_h, dp_f,
+                    dp_prev_f, dp_tb,
+                )
+                .or(fast)
+            } else {
+                fast
+            }
         } else {
             fast
         }
@@ -1113,10 +1422,39 @@ fn extend_target_candidates(
         } else {
             fwd
         };
-        if let Some((local_start, hit)) = score_candidate(
-            idx, false, cand, q, min_score, cfg, ref_buf, dp_h, dp_prev_h, dp_f, dp_prev_f, dp_tb,
-        ) {
-            if hit.score >= min_score {
+        let secondary_fast = !cand.pair_boosted && best_score >= max_possible - 12;
+        let cand_min = if secondary_fast {
+            min_score.max(best_score - 48)
+        } else {
+            min_score
+        };
+        let scored = if secondary_fast {
+            // Pre-screen non-pair-boosted secondary target candidates with zero-traceback
+            // `SCORE_ONLY` DP at `best_score - 48` (`compute_mapq` saturates at delta=18);
+            // only compute full traceback on the ~2% that actually clear `cand_min`!
+            score_candidate(
+                idx, false, true, cand, q, cand_min, cfg, ref_buf, dp_h, dp_prev_h, dp_f,
+                dp_prev_f, dp_tb,
+            )
+            .filter(|(_, sh)| sh.score >= cand_min)
+            .and_then(|(ls, sh)| {
+                if !sh.cigar.is_empty() {
+                    Some((ls, sh))
+                } else {
+                    score_candidate(
+                        idx, false, false, cand, q, cand_min, cfg, ref_buf, dp_h, dp_prev_h, dp_f,
+                        dp_prev_f, dp_tb,
+                    )
+                }
+            })
+        } else {
+            score_candidate(
+                idx, false, false, cand, q, cand_min, cfg, ref_buf, dp_h, dp_prev_h, dp_f,
+                dp_prev_f, dp_tb,
+            )
+        };
+        if let Some((local_start, hit)) = scored {
+            if hit.score >= cand_min {
                 let t = &idx.targets()[cand.contig_id as usize];
                 let aln = ReadAlignment {
                     target_id: cand.contig_id,
@@ -1175,6 +1513,7 @@ fn extend_decoy_candidates_seeded(
     seed: &SeedScratch,
     target_best_score: i32,
     target_best_hits: u16,
+    min_score_floor: i32,
     cfg: &AlignConfig,
     ref_buf: &mut Vec<u8>,
     dp_h: &mut Vec<i32>,
@@ -1189,7 +1528,11 @@ fn extend_decoy_candidates_seeded(
         return 0;
     }
     let max_possible = (fwd.len() as i32) * cfg.match_score;
-    let min_score = ((max_possible as f32) * cfg.min_score_frac).round() as i32;
+    let base_min = ((max_possible as f32) * cfg.min_score_frac).round() as i32;
+    let min_score = base_min.max(min_score_floor);
+    if min_score > max_possible {
+        return 0;
+    }
     let mut best = 0i32;
     let mut best_hits = 0u16;
     let mut min_decoy_hits = if fwd.len() >= 60 { 2u16 } else { 1u16 };
@@ -1216,8 +1559,14 @@ fn extend_decoy_candidates_seeded(
         } else {
             fwd
         };
+        let cand_min_score = if !dcand.pair_boosted && best >= min_score {
+            min_score.max(best.saturating_sub(4))
+        } else {
+            min_score
+        };
         if let Some((local_start, hit)) = score_candidate(
-            idx, true, dcand, q, min_score, cfg, ref_buf, dp_h, dp_prev_h, dp_f, dp_prev_f, dp_tb,
+            idx, true, true, dcand, q, cand_min_score, cfg, ref_buf, dp_h, dp_prev_h, dp_f,
+            dp_prev_f, dp_tb,
         ) {
             if hit.score >= min_score {
                 if hit.score > best {
@@ -1244,7 +1593,7 @@ pub fn align_single_read(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
 ) -> SingleAlignOutcome {
-    if raw_seq.len() < idx.header().minimizer_k as usize {
+    if raw_seq.len() < idx.header().minimizer_k as usize || raw_seq.len() > u16::MAX as usize {
         return SingleAlignOutcome::Unmapped;
     }
     scratch.r1_fwd.clear();
@@ -1275,16 +1624,10 @@ pub fn align_single_read(
     );
 
     if hits.is_empty() {
-        // Completely off-target read: fast seed-only decoy classification (avoids Gotoh DP!)
+        // Completely off-target read: short-circuit seed-only decoy classification (avoids Gotoh DP!)
         if !idx.decoys().is_empty() {
-            collect_decoy_seeds(idx, scratch.r1_fwd.len(), 2, &mut scratch.seed_r1);
             let min_h = if scratch.r1_fwd.len() >= 60 { 3u16 } else { 2u16 };
-            if scratch
-                .seed_r1
-                .decoy_candidates
-                .first()
-                .is_some_and(|c| c.hit_count >= min_h)
-            {
+            if has_decoy_seed_cluster(idx, scratch.r1_fwd.len(), min_h, &mut scratch.seed_r1) {
                 return SingleAlignOutcome::OffTargetDecoy { decoy_score: min_score };
             }
         }
@@ -1292,15 +1635,19 @@ pub fn align_single_read(
     }
 
     let min_decoy_coll = if scratch.r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
-    let need_decoy = if idx.has_decoy_bitmap() {
-        idx.target_range_has_decoy(
+    let has_decoy_seed = scratch.seed_r1.decoy_collision_hits >= min_decoy_coll;
+    let on_decoy_tile = !idx.has_decoy_bitmap()
+        || idx.target_range_has_decoy(
             hits[0].target_id,
             hits[0].local_start,
             hits[0].local_start + hits[0].ref_len,
-        ) || scratch.seed_r1.decoy_collision_hits >= 4
-    } else {
-        scratch.seed_r1.decoy_collision_hits >= min_decoy_coll
-    };
+        );
+    let need_decoy = !idx.decoys().is_empty()
+        && (has_decoy_seed
+            || (on_decoy_tile
+                && (hits[0].score < max_possible - 12
+                    || hits[0].indels > 0
+                    || hits[0].total_clips() > 0)));
     let t_best_score = hits[0].score;
     let t_best_hits = scratch.seed_r1.target_candidates.first().map(|c| c.hit_count).unwrap_or(0);
     let decoy_best = if need_decoy && !idx.decoys().is_empty() {
@@ -1314,6 +1661,7 @@ pub fn align_single_read(
             &scratch.seed_r1,
             t_best_score,
             t_best_hits,
+            (t_best_score - 48).max(0),
             cfg,
             &mut scratch.ref_buf,
             &mut scratch.dp_h,
@@ -1398,16 +1746,26 @@ fn rescue_mate_near(
         idx.unpack_target_slice(tid, local_s as u32, local_e - local_s, ref_buf);
 
         let diags = find_candidate_local_diags(q, ref_buf);
+        let pad_bw = cfg.band_width as i32 + 2;
         for diag in diags {
+            // Slice `ref_buf` to the exact diagonal band window so `r.len() <= 1024` always hits
+            // the vectorized `i16` Kogge-Stone DP instead of falling back to scalar `i32` DP!
+            let sub_s = (diag - pad_bw).max(0) as usize;
+            let sub_e = (diag + q.len() as i32 + pad_bw).clamp(0, ref_buf.len() as i32) as usize;
+            if sub_e <= sub_s {
+                continue;
+            }
+            let sub_r = &ref_buf[sub_s..sub_e];
+            let sub_diag = diag - sub_s as i32;
             // Try fast ungapped check first before wide ±24 Gotoh DP!
-            let ug = extend_ungapped(q, ref_buf, diag, cfg);
+            let ug = extend_ungapped(q, sub_r, sub_diag, cfg);
             let hit_opt = if let Some(ref u) = ug {
                 if u.left_clip == 0 && u.right_clip == 0 && u.mismatches <= 2 {
                     ug
                 } else {
                     let dp_min = u.score.max(min_score - 1) + 1;
                     match extend_banded_gotoh(
-                        q, ref_buf, diag, true, false, dp_min, cfg, dp_h, dp_prev_h, dp_f,
+                        q, sub_r, sub_diag, true, false, dp_min, cfg, dp_h, dp_prev_h, dp_f,
                         dp_prev_f, dp_tb,
                     ) {
                         Some(g) => Some(g),
@@ -1416,7 +1774,7 @@ fn rescue_mate_near(
                 }
             } else {
                 extend_banded_gotoh(
-                    q, ref_buf, diag, true, false, min_score, cfg, dp_h, dp_prev_h, dp_f,
+                    q, sub_r, sub_diag, true, false, min_score, cfg, dp_h, dp_prev_h, dp_f,
                     dp_prev_f, dp_tb,
                 )
             };
@@ -1424,7 +1782,7 @@ fn rescue_mate_near(
                 if hit.score >= min_score
                     && best_rescued.as_ref().is_none_or(|prev| hit.score > prev.score)
                 {
-                    let local_start = local_s as u32 + hit.ref_start as u32;
+                    let local_start = local_s as u32 + (sub_s + hit.ref_start) as u32;
                     best_rescued = Some(ReadAlignment {
                         target_id: tid,
                         chrom_id: t.chrom_id,
@@ -1514,6 +1872,140 @@ fn best_concordant_decoy_pair_score(
     }
 }
 
+/// Guardrailed F1R2/F2R1 anchored mate fast-path:
+/// When `a1` is a unique inline hit (`target_candidates.len() == 1`, zero decoy collisions,
+/// `mismatches <= 2`, 0 clips/indels, off decoy tiles), directly probe `R2` inside `a1.target_id`
+/// in the concordant opposite strand (`[a1_start - 10, a1_start + 700]` for F1R2 or
+/// `[a1_end - 700, a1_end + 10]` for F2R1), skipping `R2` minimizer extraction and `.sidx` DRAM
+/// lookups whenever `R2` passes strict ungapped + tip-indel + FR + non-decoy-tile verification.
+#[allow(clippy::too_many_arguments)]
+fn try_anchored_mate_fast_path(
+    idx: &MmapIndex,
+    a1: &ReadAlignment,
+    raw_r2: &[u8],
+    r2_fwd: &[u8],
+    r2_rc: &mut Vec<u8>,
+    r2_rc_ready: &mut bool,
+    min_r2: i32,
+    cfg: &AlignConfig,
+    ref_buf: &mut Vec<u8>,
+) -> Option<(ReadAlignment, u32, bool)> {
+    let mate_is_rc = !a1.is_rc;
+    let q2: &[u8] = if mate_is_rc {
+        ensure_rc(raw_r2, r2_rc, r2_rc_ready)
+    } else {
+        r2_fwd
+    };
+    let qlen = q2.len();
+    if qlen < 24 {
+        return None;
+    }
+    let t = &idx.targets()[a1.target_id as usize];
+    let max_span = cfg.max_insert_size.min(700);
+    let (win_s, win_e) = if !a1.is_rc {
+        let s = a1.local_start.saturating_sub(10) as usize;
+        let e = a1.local_start.saturating_add(max_span).min(t.seq_len) as usize;
+        (s, e)
+    } else {
+        let a1_end = a1.local_start.saturating_add(a1.ref_len);
+        let s = a1_end.saturating_sub(max_span) as usize;
+        let e = a1_end.saturating_add(10).min(t.seq_len) as usize;
+        (s, e)
+    };
+    if win_e < win_s + qlen {
+        return None;
+    }
+    idx.unpack_target_slice(a1.target_id, win_s as u32, win_e - win_s, ref_buf);
+
+    // Three spaced 16-bp exact probes guarantee by pigeonhole that any <=2-mismatch mate (>=56 bp)
+    // hits at least one exact probe; ~97% of clean mates match on probe #1.
+    let p1 = 4usize.min(qlen - 16);
+    let p2 = (qlen / 2).saturating_sub(8).min(qlen - 16);
+    let p3 = qlen.saturating_sub(20).min(qlen - 16);
+    let mut tried_diags: SmallVec<[i32; 4]> = SmallVec::new();
+    for &p_off in &[p1, p2, p3] {
+        let needle = &q2[p_off..p_off + 16];
+        if needle.contains(&b'N') {
+            continue;
+        }
+        for hit_pos in memchr::memmem::find_iter(ref_buf, needle).take(3) {
+            let diag = hit_pos as i32 - p_off as i32;
+            if diag < 0 || (diag as usize) + qlen > ref_buf.len() {
+                continue;
+            }
+            if tried_diags.contains(&diag) {
+                continue;
+            }
+            tried_diags.push(diag);
+            let Some(u) = extend_ungapped(q2, ref_buf, diag, cfg) else {
+                continue;
+            };
+            if u.left_clip != 0 || u.right_clip != 0 || u.indels != 0 || u.score < min_r2 {
+                continue;
+            }
+            // Tip-indel guardrail: accept <=1 mismatch anywhere, or 2 mismatches only when both
+            // outer 5-bp ends match 100% (forces any 1–2 bp tip indel to fall back to Gotoh DP).
+            let r_aln = &ref_buf[u.ref_start..u.ref_start + qlen];
+            let tip_safe = u.mismatches <= 1
+                || (u.mismatches == 2
+                    && q2[..5] == r_aln[..5]
+                    && q2[qlen - 5..] == r_aln[qlen - 5..]);
+            if !tip_safe {
+                continue;
+            }
+            let r2_local = win_s as u32 + u.ref_start as u32;
+            let r2_ref_len = u.ref_len as u32;
+            // Decoy guardrail: if R2 landed on a paralogous tile, decline fast-path so normal
+            // R2 seeding populates `seed_r2.mins` & `decoy_collision_hits` for decoy pairing!
+            if idx.target_range_has_decoy(a1.target_id, r2_local, r2_local + r2_ref_len) {
+                return None;
+            }
+            let r2_gstart = t.padded_start + r2_local;
+            let (left_start, right_start, right_end, is_f1r2) = if !a1.is_rc {
+                (
+                    a1.genomic_start,
+                    r2_gstart,
+                    r2_gstart + r2_ref_len.saturating_sub(1),
+                    true,
+                )
+            } else {
+                (
+                    r2_gstart,
+                    a1.genomic_start,
+                    a1.genomic_start + a1.ref_len.saturating_sub(1),
+                    false,
+                )
+            };
+            if right_start.saturating_add(10) < left_start || right_end < left_start {
+                continue;
+            }
+            let ins = right_end - left_start + 1;
+            if ins > cfg.max_insert_size {
+                continue;
+            }
+            let a2 = ReadAlignment {
+                target_id: a1.target_id,
+                chrom_id: t.chrom_id,
+                local_start: r2_local,
+                genomic_start: r2_gstart,
+                ref_len: r2_ref_len,
+                is_rc: mate_is_rc,
+                score: u.score,
+                second_best_score: 0,
+                decoy_best_score: 0,
+                mapq: 60,
+                mismatches: u.mismatches,
+                indels: 0,
+                left_clip: 0,
+                right_clip: 0,
+                cigar: u.cigar,
+            };
+            return Some((a2, ins, is_f1r2));
+        }
+    }
+    None
+}
+
 /// Align a paired-end DNA read pair `(raw_r1, raw_r2)` with `R1 ∩ R2` target intersection,
 /// strict FR concordance, concordant competitive decoy validation, calibrated paired MAPQ,
 /// and cross-target mate rescue.
@@ -1525,8 +2017,30 @@ pub fn align_paired_reads(
     scratch: &mut AlignScratch,
 ) -> PairedAlignOutcome {
     let k = idx.header().minimizer_k as usize;
-    if raw_r1.len() < k || raw_r2.len() < k {
+    let r1_ok = raw_r1.len() >= k && raw_r1.len() <= u16::MAX as usize;
+    let r2_ok = raw_r2.len() >= k && raw_r2.len() <= u16::MAX as usize;
+    if !r1_ok && !r2_ok {
         return PairedAlignOutcome::Unmapped;
+    }
+    if !r1_ok {
+        return match align_single_read(idx, raw_r2, cfg, scratch) {
+            SingleAlignOutcome::Mapped(a2) => PairedAlignOutcome::SingleMapped {
+                r1: None,
+                r2: Some(a2),
+            },
+            SingleAlignOutcome::OffTargetDecoy { .. } => PairedAlignOutcome::OffTargetDecoy,
+            SingleAlignOutcome::Unmapped => PairedAlignOutcome::Unmapped,
+        };
+    }
+    if !r2_ok {
+        return match align_single_read(idx, raw_r1, cfg, scratch) {
+            SingleAlignOutcome::Mapped(a1) => PairedAlignOutcome::SingleMapped {
+                r1: Some(a1),
+                r2: None,
+            },
+            SingleAlignOutcome::OffTargetDecoy { .. } => PairedAlignOutcome::OffTargetDecoy,
+            SingleAlignOutcome::Unmapped => PairedAlignOutcome::Unmapped,
+        };
     }
 
     scratch.r1_fwd.clear();
@@ -1542,46 +2056,140 @@ pub fn align_paired_reads(
     let min_r1 = ((max_r1 as f32) * cfg.min_score_frac).round() as i32;
     let min_r2 = ((max_r2 as f32) * cfg.min_score_frac).round() as i32;
 
-    // Seed both mates first and run R1 ∩ R2 intersection prioritization BEFORE extension!
-    collect_target_seeds(idx, &scratch.r1_fwd, cfg.max_target_candidates, &mut scratch.seed_r1);
-    collect_target_seeds(idx, &scratch.r2_fwd, cfg.max_target_candidates, &mut scratch.seed_r2);
-    boost_paired_target_intersection(idx, &mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
+    collect_target_seeds(
+        idx,
+        &scratch.r1_fwd,
+        cfg.max_target_candidates,
+        &mut scratch.seed_r1,
+    );
 
+    // Anchored-mate fast path: when R1 uniquely locks a single non-decoy target with >= 4 inline
+    // minimizers, extend R1 first and try direct anchored mate verification for R2 before running
+    // R2 minimizer extraction + `.sidx` lookups!
     let mut r1_hits: SmallVec<[ReadAlignment; 4]> = SmallVec::new();
     let mut r2_hits: SmallVec<[ReadAlignment; 4]> = SmallVec::new();
+    let r1_unique_anchor = scratch.seed_r1.unique_inline_only
+        && !scratch.seed_r1.saw_decoy_collision
+        && scratch.seed_r1.target_candidates.len() == 1
+        && scratch.seed_r1.target_candidates[0].hit_count >= 4;
 
-    extend_target_candidates(
-        idx,
-        raw_r1,
-        &scratch.r1_fwd,
-        &mut scratch.r1_rc,
-        &mut r1_rc_ready,
-        &scratch.seed_r1,
-        cfg,
-        &mut scratch.ref_buf,
-        &mut scratch.dp_h,
-        &mut scratch.dp_prev_h,
-        &mut scratch.dp_f,
-        &mut scratch.dp_prev_f,
-        &mut scratch.dp_tb,
-        &mut r1_hits,
-    );
-    extend_target_candidates(
-        idx,
-        raw_r2,
-        &scratch.r2_fwd,
-        &mut scratch.r2_rc,
-        &mut r2_rc_ready,
-        &scratch.seed_r2,
-        cfg,
-        &mut scratch.ref_buf,
-        &mut scratch.dp_h,
-        &mut scratch.dp_prev_h,
-        &mut scratch.dp_f,
-        &mut scratch.dp_prev_f,
-        &mut scratch.dp_tb,
-        &mut r2_hits,
-    );
+    if r1_unique_anchor {
+        extend_target_candidates(
+            idx,
+            raw_r1,
+            &scratch.r1_fwd,
+            &mut scratch.r1_rc,
+            &mut r1_rc_ready,
+            &scratch.seed_r1,
+            cfg,
+            &mut scratch.ref_buf,
+            &mut scratch.dp_h,
+            &mut scratch.dp_prev_h,
+            &mut scratch.dp_f,
+            &mut scratch.dp_prev_f,
+            &mut scratch.dp_tb,
+            &mut r1_hits,
+        );
+        if r1_hits.len() == 1 {
+            let a1 = &r1_hits[0];
+            if a1.left_clip == 0
+                && a1.right_clip == 0
+                && a1.indels == 0
+                && a1.mismatches <= 2
+                && !idx.target_range_has_decoy(
+                    a1.target_id,
+                    a1.local_start,
+                    a1.local_start + a1.ref_len,
+                )
+            {
+                if let Some((mut r2, ins, is_f1r2)) = try_anchored_mate_fast_path(
+                    idx,
+                    a1,
+                    raw_r2,
+                    &scratch.r2_fwd,
+                    &mut scratch.r2_rc,
+                    &mut r2_rc_ready,
+                    min_r2,
+                    cfg,
+                    &mut scratch.ref_buf,
+                ) {
+                    let mut r1 = r1_hits.swap_remove(0);
+                    let pscore = r1.score + r2.score;
+                    let pair_mapq = compute_mapq(pscore, 0, max_r1 + max_r2, 1);
+                    r1.mapq = pair_mapq;
+                    r2.mapq = pair_mapq;
+                    r1.second_best_score = 0;
+                    r2.second_best_score = 0;
+                    r1.decoy_best_score = 0;
+                    r2.decoy_best_score = 0;
+                    return PairedAlignOutcome::Concordant {
+                        r1,
+                        r2,
+                        pair_score: pscore,
+                        pair_second_best: 0,
+                        pair_mapq,
+                        insert_size: ins,
+                        is_f1r2,
+                    };
+                }
+            }
+        }
+        // Anchored fast-path declined: seed & extend R2 normally without re-extending R1!
+        collect_target_seeds(idx, &scratch.r2_fwd, cfg.max_target_candidates, &mut scratch.seed_r2);
+        boost_paired_target_intersection(idx, &mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
+        extend_target_candidates(
+            idx,
+            raw_r2,
+            &scratch.r2_fwd,
+            &mut scratch.r2_rc,
+            &mut r2_rc_ready,
+            &scratch.seed_r2,
+            cfg,
+            &mut scratch.ref_buf,
+            &mut scratch.dp_h,
+            &mut scratch.dp_prev_h,
+            &mut scratch.dp_f,
+            &mut scratch.dp_prev_f,
+            &mut scratch.dp_tb,
+            &mut r2_hits,
+        );
+    } else {
+        collect_target_seeds(idx, &scratch.r2_fwd, cfg.max_target_candidates, &mut scratch.seed_r2);
+        boost_paired_target_intersection(idx, &mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
+
+        extend_target_candidates(
+            idx,
+            raw_r1,
+            &scratch.r1_fwd,
+            &mut scratch.r1_rc,
+            &mut r1_rc_ready,
+            &scratch.seed_r1,
+            cfg,
+            &mut scratch.ref_buf,
+            &mut scratch.dp_h,
+            &mut scratch.dp_prev_h,
+            &mut scratch.dp_f,
+            &mut scratch.dp_prev_f,
+            &mut scratch.dp_tb,
+            &mut r1_hits,
+        );
+        extend_target_candidates(
+            idx,
+            raw_r2,
+            &scratch.r2_fwd,
+            &mut scratch.r2_rc,
+            &mut r2_rc_ready,
+            &scratch.seed_r2,
+            cfg,
+            &mut scratch.ref_buf,
+            &mut scratch.dp_h,
+            &mut scratch.dp_prev_h,
+            &mut scratch.dp_f,
+            &mut scratch.dp_prev_f,
+            &mut scratch.dp_tb,
+            &mut r2_hits,
+        );
+    }
 
     // Anchored cross-target mate rescue if one mate mapped cleanly and the other failed seeding
     if cfg.enable_mate_rescue {
@@ -1625,27 +2233,15 @@ pub fn align_paired_reads(
     }
 
     // Fast off-target shortcut: if NEITHER mate mapped to any target (even after rescue),
-    // classify OffTargetDecoy vs Unmapped via fast decoy seed hit-count without Gotoh DP!
+    // classify OffTargetDecoy vs Unmapped via short-circuit decoy seed hit-count without Gotoh DP!
     if r1_hits.is_empty() && r2_hits.is_empty() {
         if !idx.decoys().is_empty() {
-            collect_decoy_seeds(idx, scratch.r1_fwd.len(), 2, &mut scratch.seed_r1);
             let min_h1 = if scratch.r1_fwd.len() >= 60 { 3u16 } else { 2u16 };
-            if scratch
-                .seed_r1
-                .decoy_candidates
-                .first()
-                .is_some_and(|c| c.hit_count >= min_h1)
-            {
+            if has_decoy_seed_cluster(idx, scratch.r1_fwd.len(), min_h1, &mut scratch.seed_r1) {
                 return PairedAlignOutcome::OffTargetDecoy;
             }
-            collect_decoy_seeds(idx, scratch.r2_fwd.len(), 2, &mut scratch.seed_r2);
             let min_h2 = if scratch.r2_fwd.len() >= 60 { 3u16 } else { 2u16 };
-            if scratch
-                .seed_r2
-                .decoy_candidates
-                .first()
-                .is_some_and(|c| c.hit_count >= min_h2)
-            {
+            if has_decoy_seed_cluster(idx, scratch.r2_fwd.len(), min_h2, &mut scratch.seed_r2) {
                 return PairedAlignOutcome::OffTargetDecoy;
             }
         }
@@ -1654,10 +2250,8 @@ pub fn align_paired_reads(
 
     // Score all strict FR concordant target pairs FIRST so we know whether the winning pair
     // sits inside a unique target tile (0 decoy lookups!) or a paralogous tile!
-    let mut best_pair: Option<(usize, usize, i32, u32, bool)> = None;
-    let mut second_pair_score = 0i32;
-    let mut near_ties = 0u32;
-
+    type PairCand = (usize, usize, i32, u32, bool);
+    let mut concordant_pairs: SmallVec<[PairCand; 8]> = SmallVec::new();
     for (i, a1) in r1_hits.iter().enumerate() {
         for (j, a2) in r2_hits.iter().enumerate() {
             if a1.chrom_id != a2.chrom_id || a1.is_rc == a2.is_rc {
@@ -1677,28 +2271,32 @@ pub fn align_paired_reads(
                 continue;
             }
             let pscore = a1.score + a2.score;
-            match best_pair {
-                None => {
+            concordant_pairs.push((i, j, pscore, ins, is_f1r2));
+        }
+    }
+    let mut best_pair: Option<(usize, usize, i32, u32, bool)> = None;
+    let mut second_pair_score = 0i32;
+    for &(i, j, pscore, ins, is_f1r2) in &concordant_pairs {
+        match best_pair {
+            None => best_pair = Some((i, j, pscore, ins, is_f1r2)),
+            Some((_, _, cur_best, _, _)) => {
+                if pscore > cur_best {
+                    second_pair_score = cur_best;
                     best_pair = Some((i, j, pscore, ins, is_f1r2));
-                    near_ties = 1;
-                }
-                Some((_, _, cur_best, _, _)) => {
-                    if pscore > cur_best {
-                        second_pair_score = cur_best;
-                        near_ties = if pscore - cur_best <= 4 { 2 } else { 1 };
-                        best_pair = Some((i, j, pscore, ins, is_f1r2));
-                    } else {
-                        if pscore > second_pair_score {
-                            second_pair_score = pscore;
-                        }
-                        if cur_best - pscore <= 4 {
-                            near_ties += 1;
-                        }
-                    }
+                } else if pscore > second_pair_score {
+                    second_pair_score = pscore;
                 }
             }
         }
     }
+    let mut near_ties: u32 = if let Some((_, _, cur_best, _, _)) = best_pair {
+        concordant_pairs
+            .iter()
+            .filter(|&&(_, _, ps, _, _)| cur_best - ps <= 4)
+            .count() as u32
+    } else {
+        0
+    };
 
     let r1_best_score = r1_hits.first().map(|h| h.score).unwrap_or(0);
     let r1_best_hits = scratch.seed_r1.target_candidates.first().map(|c| c.hit_count).unwrap_or(0);
@@ -1712,17 +2310,27 @@ pub fn align_paired_reads(
         let min_coll_r2 = if scratch.r2_fwd.len() >= 60 { 2u16 } else { 1u16 };
         let has_decoy_seed = scratch.seed_r1.decoy_collision_hits >= min_coll_r1
             || scratch.seed_r2.decoy_collision_hits >= min_coll_r2;
-        let is_exact_pair = pscore == max_r1 + max_r2;
         let on_decoy_tile = !idx.has_decoy_bitmap()
             || idx.target_range_has_decoy(a1.target_id, a1.local_start, a1.local_start + a1.ref_len)
             || idx.target_range_has_decoy(a2.target_id, a2.local_start, a2.local_start + a2.ref_len);
-        // Always check decoys for non-exact pairs on paralogous tiles (divergent pseudogene reads
-        // carry paralog SNPs that miss target minimizers -> `decoy_collision_hits == 0` while matching
-        // the decoy 100%!), while skipping all unique exons and exact non-colliding pairs.
+        // A clean target match (`score >= max - 12`, i.e., <=2 mismatches) shares ~20+ exact target
+        // minimizers; if a homologous decoy could beat or tie it, those minimizers carry
+        // `SLOT_HAS_DECOY_BIT` (`has_decoy_seed == true`). Only divergent reads (`score < max - 12`)
+        // on paralogous tiles can miss target decoy-collision bits while matching a decoy!
+        let t1_len = idx.targets()[a1.target_id as usize].seq_len;
+        let t2_len = idx.targets()[a2.target_id as usize].seq_len;
+        let a1_int_clip = (a1.left_clip > 0 && a1.local_start > 0)
+            || (a1.right_clip > 0 && a1.local_start + a1.ref_len < t1_len);
+        let a2_int_clip = (a2.left_clip > 0 && a2.local_start > 0)
+            || (a2.right_clip > 0 && a2.local_start + a2.ref_len < t2_len);
+        let divergent_pair = a1.score < max_r1 - 12
+            || a2.score < max_r2 - 12
+            || a1.indels > 0
+            || a2.indels > 0
+            || a1_int_clip
+            || a2_int_clip;
         let need_decoy = !idx.decoys().is_empty()
-            && ((on_decoy_tile && (!is_exact_pair || has_decoy_seed))
-                || scratch.seed_r1.decoy_collision_hits >= 4
-                || scratch.seed_r2.decoy_collision_hits >= 4);
+            && (has_decoy_seed || (on_decoy_tile && divergent_pair));
 
         let mut decoy_r1 = 0i32;
         let mut decoy_r2 = 0i32;
@@ -1733,6 +2341,9 @@ pub fn align_paired_reads(
             boost_paired_decoy_intersection(&mut scratch.seed_r1, &mut scratch.seed_r2, cfg.max_insert_size);
             let mut r1_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
             let mut r2_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
+            // Provably lossless paired decoy floor: any decoy pair scoring < pscore - 48 cannot
+            // reject the target pair or change MAPQ (`compute_mapq` saturates at delta = 18).
+            let floor_r1 = (pscore - max_r2 - 48).max(0);
             decoy_r1 = extend_decoy_candidates_seeded(
                 idx,
                 raw_r1,
@@ -1742,6 +2353,7 @@ pub fn align_paired_reads(
                 &scratch.seed_r1,
                 r1_best_score,
                 r1_best_hits,
+                floor_r1,
                 cfg,
                 &mut scratch.ref_buf,
                 &mut scratch.dp_h,
@@ -1751,6 +2363,7 @@ pub fn align_paired_reads(
                 &mut scratch.dp_tb,
                 &mut r1_decoys,
             );
+            let floor_r2 = (pscore - decoy_r1 - 48).max(0);
             decoy_r2 = extend_decoy_candidates_seeded(
                 idx,
                 raw_r2,
@@ -1760,6 +2373,7 @@ pub fn align_paired_reads(
                 &scratch.seed_r2,
                 r2_best_score,
                 r2_best_hits,
+                floor_r2,
                 cfg,
                 &mut scratch.ref_buf,
                 &mut scratch.dp_h,
@@ -1802,23 +2416,25 @@ pub fn align_paired_reads(
     // Fall back to discordant / single-mate mapped (validate decoys only on mates that need it!)
     let mut r1_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
     let mut r2_decoys: SmallVec<[DecoyScoredHit; 4]> = SmallVec::new();
+    let min_coll_r1 = if scratch.r1_fwd.len() >= 60 { 2u16 } else { 1u16 };
+    let min_coll_r2 = if scratch.r2_fwd.len() >= 60 { 2u16 } else { 1u16 };
     let need_d1 = !idx.decoys().is_empty()
         && r1_hits.first().is_some_and(|h| {
-            if idx.has_decoy_bitmap() {
-                idx.target_range_has_decoy(h.target_id, h.local_start, h.local_start + h.ref_len)
-                    || scratch.seed_r1.decoy_collision_hits >= 4
-            } else {
-                scratch.seed_r1.decoy_collision_hits >= if scratch.r1_fwd.len() >= 60 { 2 } else { 1 }
-            }
+            let has_seed = scratch.seed_r1.decoy_collision_hits >= min_coll_r1;
+            let on_tile = !idx.has_decoy_bitmap()
+                || idx.target_range_has_decoy(h.target_id, h.local_start, h.local_start + h.ref_len);
+            has_seed
+                || (on_tile
+                    && (h.score < max_r1 - 12 || h.indels > 0 || h.total_clips() > 0))
         });
     let need_d2 = !idx.decoys().is_empty()
         && r2_hits.first().is_some_and(|h| {
-            if idx.has_decoy_bitmap() {
-                idx.target_range_has_decoy(h.target_id, h.local_start, h.local_start + h.ref_len)
-                    || scratch.seed_r2.decoy_collision_hits >= 4
-            } else {
-                scratch.seed_r2.decoy_collision_hits >= if scratch.r2_fwd.len() >= 60 { 2 } else { 1 }
-            }
+            let has_seed = scratch.seed_r2.decoy_collision_hits >= min_coll_r2;
+            let on_tile = !idx.has_decoy_bitmap()
+                || idx.target_range_has_decoy(h.target_id, h.local_start, h.local_start + h.ref_len);
+            has_seed
+                || (on_tile
+                    && (h.score < max_r2 - 12 || h.indels > 0 || h.total_clips() > 0))
         });
     let decoy_r1 = if need_d1 {
         collect_decoy_seeds(idx, scratch.r1_fwd.len(), cfg.max_decoy_candidates, &mut scratch.seed_r1);
@@ -1831,6 +2447,7 @@ pub fn align_paired_reads(
             &scratch.seed_r1,
             r1_best_score,
             r1_best_hits,
+            (r1_best_score - 48).max(0),
             cfg,
             &mut scratch.ref_buf,
             &mut scratch.dp_h,
@@ -1854,6 +2471,7 @@ pub fn align_paired_reads(
             &scratch.seed_r2,
             r2_best_score,
             r2_best_hits,
+            (r2_best_score - 48).max(0),
             cfg,
             &mut scratch.ref_buf,
             &mut scratch.dp_h,

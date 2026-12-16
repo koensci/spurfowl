@@ -461,11 +461,11 @@ pub struct MmapAnn {
 
 impl MmapAnn {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
         // SAFETY: `.sann` files are immutable read-only artifacts once written; header magic,
-        // version, section alignment/bounds, and CRC32 checksums are verified below.
+        // version, section alignment/bounds, sort order, and CRC32 checksums are verified below.
         #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| SpurfowlError::io_path(path, e))? };
         Self::from_mmap(mmap)
     }
 
@@ -584,17 +584,32 @@ impl MmapAnn {
                 return Err(SpurfowlError::InvalidDb("gnomad chrom_id out of bounds".into()));
             }
         }
+        for w in ann.gnomad_snps().windows(2) {
+            if (w[0].chrom_id, w[0].pos) > (w[1].chrom_id, w[1].pos) {
+                return Err(SpurfowlError::InvalidDb("gnomad_snps not sorted by (chrom_id, pos)".into()));
+            }
+        }
         for h in ann.hotspots() {
             if h.chrom_id >= num_chroms {
                 return Err(SpurfowlError::InvalidDb("hotspot chrom_id out of bounds".into()));
             }
             chk_str(h.ref_seq)?; chk_str(h.alt_seq)?; chk_str(h.gene_name)?; chk_str(h.label)?;
         }
+        for w in ann.hotspots().windows(2) {
+            if (w[0].chrom_id, w[0].pos) > (w[1].chrom_id, w[1].pos) {
+                return Err(SpurfowlError::InvalidDb("hotspots not sorted by (chrom_id, pos)".into()));
+            }
+        }
         for p in ann.pon_sites() {
             if p.chrom_id >= num_chroms {
                 return Err(SpurfowlError::InvalidDb("pon chrom_id out of bounds".into()));
             }
             chk_str(p.ref_seq)?; chk_str(p.alt_seq)?;
+        }
+        for w in ann.pon_sites().windows(2) {
+            if (w[0].chrom_id, w[0].pos) > (w[1].chrom_id, w[1].pos) {
+                return Err(SpurfowlError::InvalidDb("pon_sites not sorted by (chrom_id, pos)".into()));
+            }
         }
         for fp in ann.fp_snps() {
             if fp.chrom_id >= num_chroms {
@@ -608,7 +623,17 @@ impl MmapAnn {
             }
             chk_str(m.label)?;
         }
+        for w in ann.masked_regions().windows(2) {
+            if (w[0].chrom_id, w[0].start) > (w[1].chrom_id, w[1].start) {
+                return Err(SpurfowlError::InvalidDb("masked_regions not sorted by (chrom_id, start)".into()));
+            }
+        }
         for t in ann.microbial_taxa() { chk_str(t.name)?; chk_str(t.accession)?; }
+        for w in ann.microbial_kmers().windows(2) {
+            if w[0] > w[1] {
+                return Err(SpurfowlError::InvalidDb("microbial_kmers not sorted".into()));
+            }
+        }
         if header.microbial_stride_shift > 12
             || (!ann.microbial_kmers().is_empty() && !(15..=25).contains(&header.microbial_k))
         {

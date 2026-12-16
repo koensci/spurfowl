@@ -94,32 +94,48 @@ pub fn is_clean_upper_acgt(seq: &[u8]) -> bool {
     bad == 0
 }
 
+/// Lookup table mapping packed 2-bit byte -> 4 uppercase ASCII bases (1 KB, L1-resident).
+const BYTE_TO_4ASCII: [[u8; 4]; 256] = {
+    let mut lut = [[b'A'; 4]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        lut[b] = [
+            TWOBIT_TO_ASCII[b & 3],
+            TWOBIT_TO_ASCII[(b >> 2) & 3],
+            TWOBIT_TO_ASCII[(b >> 4) & 3],
+            TWOBIT_TO_ASCII[(b >> 6) & 3],
+        ];
+        b += 1;
+    }
+    lut
+};
+
 /// Append uppercase-normalized sequence (`A/C/G/T/N`) to `dst`. Returns `true` if any `N` was seen.
 pub fn append_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
-    let mut has_ambig = false;
-    dst.reserve(seq.len());
-    for &b in seq {
+    let start = dst.len();
+    dst.resize(start + seq.len(), 0);
+    let out = &mut dst[start..];
+    let mut ambig = 0u8;
+    for (slot, &b) in out.iter_mut().zip(seq.iter()) {
         let nb = ASCII_NORM[b as usize];
-        if nb == b'N' {
-            has_ambig = true;
-        }
-        dst.push(nb);
+        *slot = nb;
+        ambig |= u8::from(nb == b'N');
     }
-    has_ambig
+    ambig != 0
 }
 
 /// Append uppercase reverse-complemented (`A/C/G/T/N`) sequence to `dst`. Returns `true` if any `N` was seen.
 pub fn append_revcomp_normalized(seq: &[u8], dst: &mut Vec<u8>) -> bool {
-    let mut has_ambig = false;
-    dst.reserve(seq.len());
-    for &b in seq.iter().rev() {
+    let start = dst.len();
+    dst.resize(start + seq.len(), 0);
+    let out = &mut dst[start..];
+    let mut ambig = 0u8;
+    for (slot, &b) in out.iter_mut().zip(seq.iter().rev()) {
         let cb = ASCII_RC_NORM[b as usize];
-        if cb == b'N' {
-            has_ambig = true;
-        }
-        dst.push(cb);
+        *slot = cb;
+        ambig |= u8::from(cb == b'N');
     }
-    has_ambig
+    ambig != 0
 }
 
 /// Return uppercase reverse complement of `seq`.
@@ -210,32 +226,29 @@ pub fn get_2bit_ascii(packed: &[u8], base_offset: u64) -> u8 {
 /// Unpack `len` bases starting at `base_offset` from `packed` into `dst` (clearing `dst` first).
 pub fn unpack_2bit_into(packed: &[u8], base_offset: u64, len: usize, dst: &mut Vec<u8>) {
     dst.clear();
-    dst.reserve(len);
     if len == 0 {
         return;
     }
+    dst.resize(len, 0);
+    let out = dst.as_mut_slice();
     let mut pos = base_offset;
-    let mut rem = len;
-    while rem > 0 && (pos & 3) != 0 {
-        dst.push(get_2bit_ascii(packed, pos));
+    let mut wi = 0usize;
+    while wi < len && (pos & 3) != 0 {
+        out[wi] = get_2bit_ascii(packed, pos);
         pos += 1;
-        rem -= 1;
+        wi += 1;
     }
     let mut byte_idx = (pos >> 2) as usize;
-    while rem >= 4 {
-        let b = packed[byte_idx];
-        dst.push(TWOBIT_TO_ASCII[(b & 0x03) as usize]);
-        dst.push(TWOBIT_TO_ASCII[((b >> 2) & 0x03) as usize]);
-        dst.push(TWOBIT_TO_ASCII[((b >> 4) & 0x03) as usize]);
-        dst.push(TWOBIT_TO_ASCII[((b >> 6) & 0x03) as usize]);
+    while wi + 4 <= len {
+        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
+        out[wi..wi + 4].copy_from_slice(&quad);
         byte_idx += 1;
-        rem -= 4;
+        wi += 4;
     }
-    if rem > 0 {
-        let b = packed[byte_idx];
-        for j in 0..rem {
-            dst.push(TWOBIT_TO_ASCII[((b >> (2 * j)) & 0x03) as usize]);
-        }
+    if wi < len {
+        let quad = BYTE_TO_4ASCII[packed[byte_idx] as usize];
+        let rem = len - wi;
+        out[wi..len].copy_from_slice(&quad[..rem]);
     }
 }
 
@@ -373,6 +386,7 @@ macro_rules! step_8_wide_w8 {
         $s1:expr,
         $s2:expr,
         $ring:expr,
+        $cur_min:expr,
         $last_emitted_pos:expr,
         $emit:expr
     ) => {{
@@ -398,11 +412,19 @@ macro_rules! step_8_wide_w8 {
                     mix_bits_hoisted(canon & $hash_mask, $hash_mask, $s1, $s2)
                 };
                 let pos_j = $idx + $j;
-                $ring[pos_j & 7] = pack_min_key(h, pos_j as u32, is_rc);
-                if pos_j >= 7 {
-                    let min_k = ($ring[0].min($ring[1]))
+                let slot = pos_j & 7;
+                let evicted = $ring[slot];
+                let new_k = pack_min_key(h, pos_j as u32, is_rc);
+                $ring[slot] = new_k;
+                if evicted == $cur_min {
+                    $cur_min = ($ring[0].min($ring[1]))
                         .min($ring[2].min($ring[3]))
                         .min(($ring[4].min($ring[5])).min($ring[6].min($ring[7])));
+                } else if new_k < $cur_min {
+                    $cur_min = new_k;
+                }
+                if pos_j >= 7 {
+                    let min_k = $cur_min;
                     let best_local = 32767 - ((min_k >> 1) & 32767) as u32;
                     let abs_pos = $base_offset + best_local;
                     if abs_pos != $last_emitted_pos {
@@ -550,6 +572,7 @@ fn extract_clean_w8_swar_const<const HASH_BITS: u32, const K: usize>(
     }
 
     let mut ring = [u64::MAX; 8];
+    let mut cur_min = u64::MAX;
     let mut last_emitted_pos = u32::MAX;
     let mut idx = 0usize;
 
@@ -568,6 +591,7 @@ fn extract_clean_w8_swar_const<const HASH_BITS: u32, const K: usize>(
             s1,
             s2,
             ring,
+            cur_min,
             last_emitted_pos,
             f
         );
@@ -589,11 +613,19 @@ fn extract_clean_w8_swar_const<const HASH_BITS: u32, const K: usize>(
         } else {
             mix_bits_hoisted(canon & hash_mask, hash_mask, s1, s2)
         };
-        ring[idx & 7] = pack_min_key(h, idx as u32, is_rc);
-        if idx >= 7 {
-            let min_k = (ring[0].min(ring[1]))
+        let slot = idx & 7;
+        let evicted = ring[slot];
+        let new_k = pack_min_key(h, idx as u32, is_rc);
+        ring[slot] = new_k;
+        if evicted == cur_min {
+            cur_min = (ring[0].min(ring[1]))
                 .min(ring[2].min(ring[3]))
                 .min((ring[4].min(ring[5])).min(ring[6].min(ring[7])));
+        } else if new_k < cur_min {
+            cur_min = new_k;
+        }
+        if idx >= 7 {
+            let min_k = cur_min;
             let best_local = 32767 - ((min_k >> 1) & 32767) as u32;
             let abs_pos = base_offset + best_local;
             if abs_pos != last_emitted_pos {
@@ -732,6 +764,7 @@ pub fn find_microsatellites_in_seq(seq: &[u8], flank_bp: usize) -> Vec<MicrosatH
     let limit = n.saturating_sub(flank_bp);
     while i < limit {
         let mut matched: Option<MicrosatHit> = None;
+        let mut overlong_skip: usize = 0;
         for motif_len in 1usize..=3 {
             let min_bp = match motif_len {
                 1 => 10usize,
@@ -743,6 +776,14 @@ pub fn find_microsatellites_in_seq(seq: &[u8], flank_bp: usize) -> Vec<MicrosatH
             }
             let unit = &seq[i..i + motif_len];
             if unit.iter().any(|&b| is_ambiguous(b)) {
+                continue;
+            }
+            // Never start mid-run: if the preceding motif_len bases match `unit`, this is not a run boundary!
+            if i >= motif_len
+                && (0..motif_len).all(|m| {
+                    ASCII_NORM[seq[i - motif_len + m] as usize] == ASCII_NORM[unit[m] as usize]
+                })
+            {
                 continue;
             }
             if motif_len >= 2
@@ -768,10 +809,18 @@ pub fn find_microsatellites_in_seq(seq: &[u8], flank_bp: usize) -> Vec<MicrosatH
                 }
             }
             let tract_bp = end - i;
-            if (min_bp..=60).contains(&tract_bp) {
+            if tract_bp > 60 {
+                overlong_skip = overlong_skip.max(end);
+                continue;
+            }
+            if tract_bp >= min_bp {
                 let left_clean = !seq[i - flank_bp..i].iter().any(|&b| is_ambiguous(b));
                 let right_clean = !seq[end..end + flank_bp].iter().any(|&b| is_ambiguous(b));
-                if left_clean && right_clean {
+                let right_continues = end + motif_len <= seq.len()
+                    && (0..motif_len).all(|m| {
+                        ASCII_NORM[seq[end + m] as usize] == ASCII_NORM[unit[m] as usize]
+                    });
+                if left_clean && right_clean && !right_continues {
                     let mut motif = [0u8; 3];
                     for m in 0..motif_len {
                         motif[m] = ASCII_NORM[unit[m] as usize];
@@ -791,6 +840,8 @@ pub fn find_microsatellites_in_seq(seq: &[u8], flank_bp: usize) -> Vec<MicrosatH
             let advance = hit.repeat_bp as usize + flank_bp;
             hits.push(hit);
             i += advance;
+        } else if overlong_skip > i {
+            i = overlong_skip;
         } else {
             i += 1;
         }

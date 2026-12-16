@@ -1,31 +1,36 @@
-//! Binary `.sidx` v2 container format: 64-byte-aligned sections, `bytemuck::Pod`
+//! Binary `.sidx` v3 container format: 64-byte-aligned sections, `bytemuck::Pod`
 //! zero-copy structs, header + per-section CRC32 & alignment/bounds verification,
-//! exact 1-bit `TargetCoreBitmap` + `CoreIntervals`, inline 1-hit minimizer slots,
+//! exact 1-bit `TargetCoreBitmap` + `CoreIntervals`, cache-compact SoA minimizer
+//! bucket tables (`u32` offsets + `u32` keys + 8-byte inline/multi `MinSlot`),
 //! and `memmap2` zero-copy reader/writer.
 
 use crate::error::{Result, SpurfowlError};
 use crate::seq::{canonical_chrom, get_2bit_ascii, unpack_2bit, unpack_2bit_into};
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SIDX_MAGIC: [u8; 8] = *b"SPURFW01";
-pub const SIDX_VERSION: u32 = 2;
+pub const SIDX_VERSION: u32 = 3;
 pub const SECTION_ALIGN: u64 = 64;
 
 pub const FLAG_HAS_DECOYS: u32 = 1 << 0;
 pub const FLAG_HAS_SECTION_CRC32: u32 = 1 << 1;
 pub const FLAG_HAS_MSI_LOCI: u32 = 1 << 2;
 pub const FLAG_HAS_DECOY_BITMAP: u32 = 1 << 3;
+pub const FLAG_HAS_AMBIG_RUNS: u32 = 1 << 4;
 
 /// Resolution of the optional per-tile `TargetDecoyBitmap` (256 bp per bit -> ~54 KB for 111 Mb WES).
 pub const DECOY_TILE_BP: usize = 256;
 
-/// Bit 63 of `MinBucketEntry::slot`: `0` = single inline `PackedSeedHit`, `1` = multi-hit range in `Postings`.
+/// Bit 63 of `MinSlot`: `0` = single inline `PackedSeedHit`, `1` = multi-hit range in `Postings`.
 pub const SLOT_MULTI_BIT: u64 = 1u64 << 63;
-/// Bit 62 of `MinBucketEntry::slot`: `1` = at least one competitive decoy shares this minimizer.
+/// Bit 62 of `MinSlot`: `1` = at least one competitive decoy shares this minimizer.
 pub const SLOT_HAS_DECOY_BIT: u64 = 1u64 << 62;
 
 #[repr(u32)]
@@ -38,20 +43,22 @@ pub enum SectionTag {
     CoreIntervals = 5,
     TargetSeq2Bit = 6,
     TargetMinBucketOffsets = 7,
-    TargetMinBuckets = 8,
+    TargetMinKeys = 8,
     TargetMinPostings = 9,
     Decoys = 10,
     DecoySeq2Bit = 11,
     DecoyMinBucketOffsets = 12,
-    DecoyMinBuckets = 13,
+    DecoyMinKeys = 13,
     DecoyMinPostings = 14,
     MsiLoci = 15,
     TargetDecoyBitmap = 16,
+    TargetAmbigRuns = 17,
+    TargetMinSlots = 18,
+    DecoyMinSlots = 19,
 }
 
 impl SectionTag {
-    pub const REQUIRED_COUNT: usize = 15;
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 19;
 
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
@@ -62,15 +69,18 @@ impl SectionTag {
             5 => Some(Self::CoreIntervals),
             6 => Some(Self::TargetSeq2Bit),
             7 => Some(Self::TargetMinBucketOffsets),
-            8 => Some(Self::TargetMinBuckets),
+            8 => Some(Self::TargetMinKeys),
             9 => Some(Self::TargetMinPostings),
             10 => Some(Self::Decoys),
             11 => Some(Self::DecoySeq2Bit),
             12 => Some(Self::DecoyMinBucketOffsets),
-            13 => Some(Self::DecoyMinBuckets),
+            13 => Some(Self::DecoyMinKeys),
             14 => Some(Self::DecoyMinPostings),
             15 => Some(Self::MsiLoci),
             16 => Some(Self::TargetDecoyBitmap),
+            17 => Some(Self::TargetAmbigRuns),
+            18 => Some(Self::TargetMinSlots),
+            19 => Some(Self::DecoyMinSlots),
             _ => None,
         }
     }
@@ -254,58 +264,61 @@ impl PackedSeedHit {
     }
 }
 
-/// One bucket entry in the zero-copy minimizer hash table with inline 1-hit fast path.
+/// Compact 8-byte SoA value slot in the zero-copy minimizer hash table (paired 1:1 with
+/// `u32` `key_lo` in `TargetMinKeys`/`DecoyMinKeys`, eliminating 4-byte padding and keeping
+/// key probes strictly inside dense 4-byte-per-key cache lines).
 ///
-/// `slot` encoding:
+/// Encoding:
 /// - `bit 63 == 0` (**inline single hit**, zero `Postings` read!):
 ///   `bits [0..56)` = `PackedSeedHit`, `bit 62` = `SLOT_HAS_DECOY_BIT`.
 /// - `bit 63 == 1` (**multi-hit range**):
 ///   `bits [0..32)` = `posting_offset: u32`, `bits [32..48)` = `posting_len: u16`,
 ///   `bit 62` = `SLOT_HAS_DECOY_BIT`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct MinBucketEntry {
-    pub slot: u64,
-    pub key_lo: u32,
-    pub _pad: u32,
-}
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
+pub struct MinSlot(pub u64);
 
-impl MinBucketEntry {
+impl MinSlot {
     #[inline]
-    pub const fn inline(key_lo: u32, hit: PackedSeedHit, has_decoy: bool) -> Self {
+    pub const fn inline(hit: PackedSeedHit, has_decoy: bool) -> Self {
         let slot = (hit.0 & PackedSeedHit::PAYLOAD_MASK)
             | if has_decoy { SLOT_HAS_DECOY_BIT } else { 0 };
-        Self { slot, key_lo, _pad: 0 }
+        Self(slot)
     }
 
     #[inline]
-    pub const fn multi(key_lo: u32, offset: u32, len: u16, has_decoy: bool) -> Self {
+    pub const fn multi(offset: u32, len: u16, has_decoy: bool) -> Self {
         let slot = SLOT_MULTI_BIT
             | (offset as u64)
             | ((len as u64) << 32)
             | if has_decoy { SLOT_HAS_DECOY_BIT } else { 0 };
-        Self { slot, key_lo, _pad: 0 }
+        Self(slot)
+    }
+
+    #[inline]
+    pub fn set_has_decoy(&mut self) {
+        self.0 |= SLOT_HAS_DECOY_BIT;
     }
 
     #[inline]
     pub const fn is_multi(self) -> bool {
-        (self.slot & SLOT_MULTI_BIT) != 0
+        (self.0 & SLOT_MULTI_BIT) != 0
     }
 
     #[inline]
     pub const fn has_decoy(self) -> bool {
-        (self.slot & SLOT_HAS_DECOY_BIT) != 0
+        (self.0 & SLOT_HAS_DECOY_BIT) != 0
     }
 
     #[inline]
     pub const fn inline_hit(self) -> PackedSeedHit {
-        PackedSeedHit(self.slot & PackedSeedHit::PAYLOAD_MASK)
+        PackedSeedHit(self.0 & PackedSeedHit::PAYLOAD_MASK)
     }
 
     #[inline]
     pub const fn multi_range(self) -> (usize, usize) {
-        let off = (self.slot & 0xFFFF_FFFF) as usize;
-        let len = ((self.slot >> 32) & 0xFFFF) as usize;
+        let off = (self.0 & 0xFFFF_FFFF) as usize;
+        let len = ((self.0 >> 32) & 0xFFFF) as usize;
         (off, off + len)
     }
 }
@@ -341,6 +354,17 @@ pub struct MsiLocusRecord {
     pub _pad: u8,
 }
 
+/// Sparse contiguous run of ambiguous (`N`/IUPAC non-ACGT) reference bases inside a target,
+/// sorted by `(target_id, local_start)`. Zero overhead for targets with `FLAG_HAS_AMBIG == 0`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct AmbigRunRecord {
+    pub target_id: u32,
+    pub local_start: u32,
+    pub len: u32,
+    pub _pad: u32,
+}
+
 /// Owned buffers assembled during `spurfowl index` before writing to `.sidx`.
 pub struct IndexBuffers {
     pub header: IndexHeader,
@@ -350,16 +374,19 @@ pub struct IndexBuffers {
     pub target_core_bitmap: Vec<u8>,
     pub core_intervals: Vec<CoreIntervalRecord>,
     pub target_seq_2bit: Vec<u8>,
-    pub target_min_bucket_offsets: Vec<u64>,
-    pub target_min_buckets: Vec<MinBucketEntry>,
+    pub target_min_bucket_offsets: Vec<u32>,
+    pub target_min_keys: Vec<u32>,
+    pub target_min_slots: Vec<MinSlot>,
     pub target_min_postings: Vec<PackedSeedHit>,
     pub decoys: Vec<DecoyRecord>,
     pub decoy_seq_2bit: Vec<u8>,
-    pub decoy_min_bucket_offsets: Vec<u64>,
-    pub decoy_min_buckets: Vec<MinBucketEntry>,
+    pub decoy_min_bucket_offsets: Vec<u32>,
+    pub decoy_min_keys: Vec<u32>,
+    pub decoy_min_slots: Vec<MinSlot>,
     pub decoy_min_postings: Vec<PackedSeedHit>,
     pub msi_loci: Vec<MsiLocusRecord>,
     pub target_decoy_bitmap: Vec<u8>,
+    pub target_ambig_runs: Vec<AmbigRunRecord>,
 }
 
 pub fn compute_header_crc32(hdr: &IndexHeader) -> u32 {
@@ -373,7 +400,7 @@ fn align_up(v: u64, align: u64) -> u64 {
 }
 
 pub fn write_sidx(path: &Path, buffers: &mut IndexBuffers) -> Result<()> {
-    let file = File::create(path)?;
+    let file = File::create(path).map_err(|e| SpurfowlError::io_path(path, e))?;
     let mut w = BufWriter::with_capacity(256 * 1024, file);
 
     let sections_data: [(SectionTag, &[u8], u64); SectionTag::COUNT] = [
@@ -384,20 +411,23 @@ pub fn write_sidx(path: &Path, buffers: &mut IndexBuffers) -> Result<()> {
         (SectionTag::CoreIntervals, bytemuck::cast_slice(&buffers.core_intervals), buffers.core_intervals.len() as u64),
         (SectionTag::TargetSeq2Bit, &buffers.target_seq_2bit, buffers.target_seq_2bit.len() as u64),
         (SectionTag::TargetMinBucketOffsets, bytemuck::cast_slice(&buffers.target_min_bucket_offsets), buffers.target_min_bucket_offsets.len() as u64),
-        (SectionTag::TargetMinBuckets, bytemuck::cast_slice(&buffers.target_min_buckets), buffers.target_min_buckets.len() as u64),
+        (SectionTag::TargetMinKeys, bytemuck::cast_slice(&buffers.target_min_keys), buffers.target_min_keys.len() as u64),
         (SectionTag::TargetMinPostings, bytemuck::cast_slice(&buffers.target_min_postings), buffers.target_min_postings.len() as u64),
         (SectionTag::Decoys, bytemuck::cast_slice(&buffers.decoys), buffers.decoys.len() as u64),
         (SectionTag::DecoySeq2Bit, &buffers.decoy_seq_2bit, buffers.decoy_seq_2bit.len() as u64),
         (SectionTag::DecoyMinBucketOffsets, bytemuck::cast_slice(&buffers.decoy_min_bucket_offsets), buffers.decoy_min_bucket_offsets.len() as u64),
-        (SectionTag::DecoyMinBuckets, bytemuck::cast_slice(&buffers.decoy_min_buckets), buffers.decoy_min_buckets.len() as u64),
+        (SectionTag::DecoyMinKeys, bytemuck::cast_slice(&buffers.decoy_min_keys), buffers.decoy_min_keys.len() as u64),
         (SectionTag::DecoyMinPostings, bytemuck::cast_slice(&buffers.decoy_min_postings), buffers.decoy_min_postings.len() as u64),
         (SectionTag::MsiLoci, bytemuck::cast_slice(&buffers.msi_loci), buffers.msi_loci.len() as u64),
         (SectionTag::TargetDecoyBitmap, &buffers.target_decoy_bitmap, buffers.target_decoy_bitmap.len() as u64),
+        (SectionTag::TargetAmbigRuns, bytemuck::cast_slice(&buffers.target_ambig_runs), buffers.target_ambig_runs.len() as u64),
+        (SectionTag::TargetMinSlots, bytemuck::cast_slice(&buffers.target_min_slots), buffers.target_min_slots.len() as u64),
+        (SectionTag::DecoyMinSlots, bytemuck::cast_slice(&buffers.decoy_min_slots), buffers.decoy_min_slots.len() as u64),
     ];
 
     buffers.header.magic = SIDX_MAGIC;
     buffers.header.format_version = SIDX_VERSION;
-    buffers.header.flags |= FLAG_HAS_SECTION_CRC32;
+    buffers.header.flags |= FLAG_HAS_SECTION_CRC32 | FLAG_HAS_AMBIG_RUNS;
     if !buffers.decoys.is_empty() {
         buffers.header.flags |= FLAG_HAS_DECOYS;
     }
@@ -443,11 +473,89 @@ pub fn write_sidx(path: &Path, buffers: &mut IndexBuffers) -> Result<()> {
     Ok(())
 }
 
+/// 1-word (64-bit) 3-probe L2/SLC-resident blocked Bloom filter built once on `MmapIndex::open`
+/// for large WES indexes (`>= 65,536` keys; zero RAM/time on small panels). Rejects ~93% of absent
+/// off-target minimizers in 1 cache-line load before touching the ~400 MiB bucket arrays.
+pub(crate) struct BlockedBloom {
+    words: Vec<AtomicU64>,
+    mask: usize,
+}
+
+impl BlockedBloom {
+    fn empty() -> Self {
+        Self {
+            words: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    fn build(
+        bucket_bits: u16,
+        offsets: &[u32],
+        keys: &[u32],
+        max_bytes: usize,
+    ) -> Self {
+        if keys.len() < 65_536 || offsets.len() < 2 {
+            return Self::empty();
+        }
+        let max_words = (max_bytes / 8).max(1 << 14);
+        let num_words = (keys.len() / 10)
+            .next_power_of_two()
+            .clamp(1 << 14, max_words);
+        let mask = num_words - 1;
+        let words: Vec<AtomicU64> = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+        let n_buckets = offsets.len() - 1;
+        let bits_u32 = bucket_bits as u32;
+        (0..n_buckets).into_par_iter().for_each(|b_idx| {
+            let s = offsets[b_idx] as usize;
+            let e = offsets[b_idx + 1] as usize;
+            let b_lo = b_idx as u64;
+            for &key_lo in &keys[s..e] {
+                let hash = ((key_lo as u64) << bits_u32) | b_lo;
+                let h = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let wi = ((h >> 32) as usize) & mask;
+                let bm = (1u64 << ((h as u32) & 63))
+                    | (1u64 << (((h >> 6) as u32) & 63))
+                    | (1u64 << (((h >> 12) as u32) & 63));
+                words[wi].fetch_or(bm, Ordering::Relaxed);
+            }
+        });
+        Self { words, mask }
+    }
+
+    #[inline(always)]
+    pub(crate) fn may_contain(&self, hash: u64) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let h = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let w = self.words[((h >> 32) as usize) & self.mask].load(Ordering::Relaxed);
+        let bm = (1u64 << ((h as u32) & 63))
+            | (1u64 << (((h >> 6) as u32) & 63))
+            | (1u64 << (((h >> 12) as u32) & 63));
+        (w & bm) == bm
+    }
+}
+
+/// Hoisted `.sidx` v3 minimizer lookup tables (avoids repeated `bytemuck` slice casts per read).
+#[derive(Copy, Clone)]
+pub(crate) struct MinimizerTables<'a> {
+    pub(crate) bucket_bits: u16,
+    pub(crate) offsets: &'a [u32],
+    pub(crate) keys: &'a [u32],
+    pub(crate) slots: &'a [MinSlot],
+    pub(crate) postings: &'a [PackedSeedHit],
+    pub(crate) bloom: &'a BlockedBloom,
+}
+
 /// Zero-copy memory-mapped `.sidx` reader with full structural, alignment, and CRC32 verification.
 pub struct MmapIndex {
     mmap: Mmap,
     header: IndexHeader,
     sections: [SectionEntry; SectionTag::COUNT],
+    chrom_lookup: FxHashMap<String, u32>,
+    target_bloom: BlockedBloom,
+    decoy_bloom: BlockedBloom,
 }
 
 fn validate_typed_section<T: Pod>(raw: &[u8], entry: &SectionEntry, tag: SectionTag) -> Result<()> {
@@ -487,12 +595,12 @@ fn validate_str_ref(r: StrRef, pool_len: usize, ctx: &str) -> Result<()> {
 impl MmapIndex {
     /// Open and strictly verify a `.sidx` file via zero-copy OS memory mapping.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
         // SAFETY: `.sidx` files are immutable read-only artifacts once written; magic, version,
         // section presence, alignment, element divisibility, bucket bounds, StrRefs, and CRC32s
         // are verified immediately below.
         #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = unsafe { Mmap::map(&file).map_err(|e| SpurfowlError::io_path(path, e))? };
         Self::from_mmap(mmap)
     }
 
@@ -512,7 +620,7 @@ impl MmapIndex {
         }
         if header.format_version != SIDX_VERSION {
             return Err(SpurfowlError::InvalidIndex(format!(
-                "unsupported .sidx version {} (expected {})",
+                "unsupported .sidx version {} (expected {}; rebuild index with `spurfowl index`)",
                 header.format_version, SIDX_VERSION
             )));
         }
@@ -531,11 +639,19 @@ impl MmapIndex {
         if header.minimizer_w == 0 || !(16..=54).contains(&header.hash_bits) {
             return Err(SpurfowlError::InvalidIndex("invalid minimizer_w or hash_bits".into()));
         }
+        if (header.num_target_keys > 0
+            && header.hash_bits.saturating_sub(header.target_bucket_bits) > 32)
+            || (header.num_decoy_keys > 0
+                && header.hash_bits.saturating_sub(header.decoy_bucket_bits) > 32)
+        {
+            return Err(SpurfowlError::InvalidIndex(
+                "hash_bits - bucket_bits exceeds 32-bit key_lo capacity".into(),
+            ));
+        }
         let n_sec = header.section_count as usize;
-        if n_sec != SectionTag::REQUIRED_COUNT && n_sec != SectionTag::COUNT {
+        if n_sec != SectionTag::COUNT {
             return Err(SpurfowlError::InvalidIndex(format!(
-                "unexpected section_count {n_sec} (expected {} or {})",
-                SectionTag::REQUIRED_COUNT,
+                "unexpected section_count {n_sec} (expected {})",
                 SectionTag::COUNT
             )));
         }
@@ -573,7 +689,7 @@ impl MmapIndex {
             }
             sections[slot] = *entry;
         }
-        if !seen[..SectionTag::REQUIRED_COUNT].iter().all(|&s| s) {
+        if !seen.iter().all(|&s| s) {
             return Err(SpurfowlError::InvalidIndex("missing required section(s)".into()));
         }
 
@@ -581,19 +697,29 @@ impl MmapIndex {
         validate_typed_section::<ChromRecord>(raw, &sections[SectionTag::Chroms as usize - 1], SectionTag::Chroms)?;
         validate_typed_section::<TargetRecord>(raw, &sections[SectionTag::Targets as usize - 1], SectionTag::Targets)?;
         validate_typed_section::<CoreIntervalRecord>(raw, &sections[SectionTag::CoreIntervals as usize - 1], SectionTag::CoreIntervals)?;
-        validate_typed_section::<u64>(raw, &sections[SectionTag::TargetMinBucketOffsets as usize - 1], SectionTag::TargetMinBucketOffsets)?;
-        validate_typed_section::<MinBucketEntry>(raw, &sections[SectionTag::TargetMinBuckets as usize - 1], SectionTag::TargetMinBuckets)?;
+        validate_typed_section::<u32>(raw, &sections[SectionTag::TargetMinBucketOffsets as usize - 1], SectionTag::TargetMinBucketOffsets)?;
+        validate_typed_section::<u32>(raw, &sections[SectionTag::TargetMinKeys as usize - 1], SectionTag::TargetMinKeys)?;
+        validate_typed_section::<MinSlot>(raw, &sections[SectionTag::TargetMinSlots as usize - 1], SectionTag::TargetMinSlots)?;
         validate_typed_section::<PackedSeedHit>(raw, &sections[SectionTag::TargetMinPostings as usize - 1], SectionTag::TargetMinPostings)?;
         validate_typed_section::<DecoyRecord>(raw, &sections[SectionTag::Decoys as usize - 1], SectionTag::Decoys)?;
-        validate_typed_section::<u64>(raw, &sections[SectionTag::DecoyMinBucketOffsets as usize - 1], SectionTag::DecoyMinBucketOffsets)?;
-        validate_typed_section::<MinBucketEntry>(raw, &sections[SectionTag::DecoyMinBuckets as usize - 1], SectionTag::DecoyMinBuckets)?;
+        validate_typed_section::<u32>(raw, &sections[SectionTag::DecoyMinBucketOffsets as usize - 1], SectionTag::DecoyMinBucketOffsets)?;
+        validate_typed_section::<u32>(raw, &sections[SectionTag::DecoyMinKeys as usize - 1], SectionTag::DecoyMinKeys)?;
+        validate_typed_section::<MinSlot>(raw, &sections[SectionTag::DecoyMinSlots as usize - 1], SectionTag::DecoyMinSlots)?;
         validate_typed_section::<PackedSeedHit>(raw, &sections[SectionTag::DecoyMinPostings as usize - 1], SectionTag::DecoyMinPostings)?;
         validate_typed_section::<MsiLocusRecord>(raw, &sections[SectionTag::MsiLoci as usize - 1], SectionTag::MsiLoci)?;
+        validate_typed_section::<AmbigRunRecord>(
+            raw,
+            &sections[SectionTag::TargetAmbigRuns as usize - 1],
+            SectionTag::TargetAmbigRuns,
+        )?;
 
-        let idx = Self {
+        let mut idx = Self {
             mmap,
             header,
             sections,
+            chrom_lookup: FxHashMap::default(),
+            target_bloom: BlockedBloom::empty(),
+            decoy_bloom: BlockedBloom::empty(),
         };
 
         // Cross-table bounds verification
@@ -618,19 +744,44 @@ impl MmapIndex {
             return Err(SpurfowlError::InvalidIndex("TargetCoreBitmap truncated".into()));
         }
         let pool_len = idx.string_pool().len();
+        let n_chroms = idx.chroms().len();
         let n_targets = idx.targets().len();
         let n_decoys = idx.decoys().len();
         let t_seq_bases = (idx.target_seq_2bit().len() as u64) * 4;
         let d_seq_bases = (idx.decoy_seq_2bit().len() as u64) * 4;
-        for c in idx.chroms() {
+        for (cid, c) in idx.chroms().iter().enumerate() {
             validate_str_ref(c.name, pool_len, "ChromRecord")?;
             let end_t = (c.first_target as usize).saturating_add(c.num_targets as usize);
             if end_t > n_targets {
                 return Err(SpurfowlError::InvalidIndex("ChromRecord target range out of bounds".into()));
             }
+            let c_tgts = &idx.targets()[c.first_target as usize..end_t];
+            for win in c_tgts.windows(2) {
+                if win[0].padded_start > win[1].padded_start {
+                    return Err(SpurfowlError::InvalidIndex(
+                        "TargetRecords not sorted by padded_start within chromosome".into(),
+                    ));
+                }
+            }
+            for t in c_tgts {
+                if t.chrom_id as usize != cid {
+                    return Err(SpurfowlError::InvalidIndex(
+                        "TargetRecord chrom_id disagrees with parent ChromRecord".into(),
+                    ));
+                }
+            }
         }
         for t in idx.targets() {
             validate_str_ref(t.gene_name, pool_len, "TargetRecord")?;
+            if (t.chrom_id as usize) >= n_chroms {
+                return Err(SpurfowlError::InvalidIndex("TargetRecord chrom_id out of bounds".into()));
+            }
+            let expected_len = t.padded_end.checked_sub(t.padded_start).and_then(|d| d.checked_add(1));
+            if expected_len != Some(t.seq_len) {
+                return Err(SpurfowlError::InvalidIndex(
+                    "TargetRecord seq_len != padded_end - padded_start + 1".into(),
+                ));
+            }
             if t.seq_offset.saturating_add(t.seq_len as u64) > t_seq_bases
                 || t.depth_offset.saturating_add(t.seq_len as u64) > header.total_padded_bp
             {
@@ -644,47 +795,129 @@ impl MmapIndex {
         }
         for ci in idx.core_intervals() {
             validate_str_ref(ci.gene_name, pool_len, "CoreIntervalRecord")?;
+            if (ci.target_id as usize) >= n_targets || (ci.chrom_id as usize) >= n_chroms {
+                return Err(SpurfowlError::InvalidIndex("CoreIntervalRecord target/chrom ID out of bounds".into()));
+            }
         }
-        // Validate bucket offset monotonicity & posting ranges
-        let check_buckets = |offsets: &[u64], buckets: &[MinBucketEntry], postings: &[PackedSeedHit], max_contig: usize, label: &str| -> Result<()> {
-            let blen = buckets.len() as u64;
+        for m in idx.msi_loci() {
+            if (m.target_id as usize) >= n_targets || (m.chrom_id as usize) >= n_chroms {
+                return Err(SpurfowlError::InvalidIndex("MsiLocusRecord target/chrom ID out of bounds".into()));
+            }
+        }
+        let ambig_runs = idx.target_ambig_runs();
+        for win in ambig_runs.windows(2) {
+            if (win[0].target_id, win[0].local_start) > (win[1].target_id, win[1].local_start) {
+                return Err(SpurfowlError::InvalidIndex(
+                    "TargetAmbigRuns not sorted by (target_id, local_start)".into(),
+                ));
+            }
+        }
+        for r in ambig_runs {
+            if (r.target_id as usize) >= n_targets {
+                return Err(SpurfowlError::InvalidIndex("AmbigRunRecord target_id out of bounds".into()));
+            }
+            let t = &idx.targets()[r.target_id as usize];
+            if r.local_start.saturating_add(r.len) > t.seq_len {
+                return Err(SpurfowlError::InvalidIndex("AmbigRunRecord extends past target seq_len".into()));
+            }
+        }
+        // Validate bucket offset monotonicity, strictly sorted per-bucket keys & posting ranges
+        let check_buckets = |offsets: &[u32],
+                             keys: &[u32],
+                             slots: &[MinSlot],
+                             postings: &[PackedSeedHit],
+                             max_contig: usize,
+                             label: &str|
+         -> Result<()> {
+            if keys.len() != slots.len() {
+                return Err(SpurfowlError::InvalidIndex(format!(
+                    "{label} keys len {} != slots len {}",
+                    keys.len(),
+                    slots.len()
+                )));
+            }
+            let blen = keys.len() as u32;
             let plen = postings.len();
+            if offsets[0] != 0 || *offsets.last().unwrap_or(&0) > blen {
+                return Err(SpurfowlError::InvalidIndex(format!(
+                    "{label} bucket offsets invalid endpoints"
+                )));
+            }
             for win in offsets.windows(2) {
                 if win[0] > win[1] || win[1] > blen {
-                    return Err(SpurfowlError::InvalidIndex(format!("{label} bucket offsets non-monotonic or OOB")));
+                    return Err(SpurfowlError::InvalidIndex(format!(
+                        "{label} bucket offsets non-monotonic or OOB"
+                    )));
+                }
+                let s = win[0] as usize;
+                let e = win[1] as usize;
+                for kw in keys[s..e].windows(2) {
+                    if kw[0] >= kw[1] {
+                        return Err(SpurfowlError::InvalidIndex(format!(
+                            "{label} bucket keys not strictly sorted"
+                        )));
+                    }
                 }
             }
-            for &b in buckets {
+            for &b in slots {
                 if b.is_multi() {
                     let (ps, pe) = b.multi_range();
                     if pe > plen || ps > pe {
-                        return Err(SpurfowlError::InvalidIndex(format!("{label} multi posting range OOB")));
+                        return Err(SpurfowlError::InvalidIndex(format!(
+                            "{label} multi posting range OOB"
+                        )));
                     }
                 } else if (b.inline_hit().contig_id() as usize) >= max_contig && max_contig > 0 {
-                    return Err(SpurfowlError::InvalidIndex(format!("{label} inline contig_id OOB")));
+                    return Err(SpurfowlError::InvalidIndex(format!(
+                        "{label} inline contig_id OOB"
+                    )));
                 }
             }
             for &p in postings {
                 if (p.contig_id() as usize) >= max_contig && max_contig > 0 {
-                    return Err(SpurfowlError::InvalidIndex(format!("{label} posting contig_id OOB")));
+                    return Err(SpurfowlError::InvalidIndex(format!(
+                        "{label} posting contig_id OOB"
+                    )));
                 }
             }
             Ok(())
         };
         check_buckets(
             idx.target_min_bucket_offsets(),
-            idx.target_min_buckets(),
+            idx.target_min_keys(),
+            idx.target_min_slots(),
             idx.target_min_postings(),
             n_targets,
             "target",
         )?;
         check_buckets(
             idx.decoy_min_bucket_offsets(),
-            idx.decoy_min_buckets(),
+            idx.decoy_min_keys(),
+            idx.decoy_min_slots(),
             idx.decoy_min_postings(),
             n_decoys,
             "decoy",
         )?;
+
+        let mut chrom_lookup = FxHashMap::with_capacity_and_hasher(n_chroms * 2, Default::default());
+        for (i, c) in idx.chroms().iter().enumerate() {
+            let cname = idx.str_of(c.name);
+            chrom_lookup.entry(cname.to_owned()).or_insert(i as u32);
+            chrom_lookup.entry(canonical_chrom(cname)).or_insert(i as u32);
+        }
+        idx.chrom_lookup = chrom_lookup;
+        idx.target_bloom = BlockedBloom::build(
+            idx.header.target_bucket_bits,
+            idx.target_min_bucket_offsets(),
+            idx.target_min_keys(),
+            16 * 1024 * 1024,
+        );
+        idx.decoy_bloom = BlockedBloom::build(
+            idx.header.decoy_bucket_bits,
+            idx.decoy_min_bucket_offsets(),
+            idx.decoy_min_keys(),
+            8 * 1024 * 1024,
+        );
 
         Ok(idx)
     }
@@ -724,14 +957,11 @@ impl MmapIndex {
     }
 
     pub fn find_chrom_id(&self, name: &str) -> Option<u32> {
-        let canon = canonical_chrom(name);
-        for (i, c) in self.chroms().iter().enumerate() {
-            let cname = self.str_of(c.name);
-            if cname == name || cname == canon || canonical_chrom(cname) == canon {
-                return Some(i as u32);
-            }
+        if let Some(&id) = self.chrom_lookup.get(name) {
+            return Some(id);
         }
-        None
+        let canon = canonical_chrom(name);
+        self.chrom_lookup.get(&canon).copied()
     }
 
     #[inline]
@@ -806,6 +1036,29 @@ impl MmapIndex {
         }
     }
 
+    /// Check whether `local_pos` on `target_id` lies within `flank_bp` of any unpadded core base
+    /// (covering coding exons and canonical splice-acceptor/donor flanks).
+    #[inline]
+    pub fn is_core_within_flank(&self, target_id: u32, local_pos: u32, flank_bp: u32) -> bool {
+        let t = &self.targets()[target_id as usize];
+        if t.seq_len == 0 {
+            return false;
+        }
+        let clamped = local_pos.min(t.seq_len - 1);
+        let base_off = t.depth_offset as usize;
+        if self.is_core_depth_idx(base_off + clamped as usize) {
+            return true;
+        }
+        let lo = clamped.saturating_sub(flank_bp) as usize;
+        let hi = (clamped + flank_bp).min(t.seq_len - 1) as usize;
+        for pos in lo..=hi {
+            if self.is_core_depth_idx(base_off + pos) {
+                return true;
+            }
+        }
+        false
+    }
+
     #[inline]
     pub fn target_seq_2bit(&self) -> &[u8] {
         self.section_bytes(SectionTag::TargetSeq2Bit)
@@ -827,13 +1080,18 @@ impl MmapIndex {
     }
 
     #[inline]
-    pub fn target_min_bucket_offsets(&self) -> &[u64] {
+    pub fn target_min_bucket_offsets(&self) -> &[u32] {
         bytemuck::cast_slice(self.section_bytes(SectionTag::TargetMinBucketOffsets))
     }
 
     #[inline]
-    pub fn target_min_buckets(&self) -> &[MinBucketEntry] {
-        bytemuck::cast_slice(self.section_bytes(SectionTag::TargetMinBuckets))
+    pub fn target_min_keys(&self) -> &[u32] {
+        bytemuck::cast_slice(self.section_bytes(SectionTag::TargetMinKeys))
+    }
+
+    #[inline]
+    pub fn target_min_slots(&self) -> &[MinSlot] {
+        bytemuck::cast_slice(self.section_bytes(SectionTag::TargetMinSlots))
     }
 
     #[inline]
@@ -842,18 +1100,49 @@ impl MmapIndex {
     }
 
     #[inline]
-    pub fn decoy_min_bucket_offsets(&self) -> &[u64] {
+    pub fn decoy_min_bucket_offsets(&self) -> &[u32] {
         bytemuck::cast_slice(self.section_bytes(SectionTag::DecoyMinBucketOffsets))
     }
 
     #[inline]
-    pub fn decoy_min_buckets(&self) -> &[MinBucketEntry] {
-        bytemuck::cast_slice(self.section_bytes(SectionTag::DecoyMinBuckets))
+    pub fn decoy_min_keys(&self) -> &[u32] {
+        bytemuck::cast_slice(self.section_bytes(SectionTag::DecoyMinKeys))
+    }
+
+    #[inline]
+    pub fn decoy_min_slots(&self) -> &[MinSlot] {
+        bytemuck::cast_slice(self.section_bytes(SectionTag::DecoyMinSlots))
     }
 
     #[inline]
     pub fn decoy_min_postings(&self) -> &[PackedSeedHit] {
         bytemuck::cast_slice(self.section_bytes(SectionTag::DecoyMinPostings))
+    }
+
+    /// Hoisted target minimizer table slices + blocked Bloom filter.
+    #[inline]
+    pub(crate) fn target_minimizer_tables(&self) -> MinimizerTables<'_> {
+        MinimizerTables {
+            bucket_bits: self.header.target_bucket_bits,
+            offsets: self.target_min_bucket_offsets(),
+            keys: self.target_min_keys(),
+            slots: self.target_min_slots(),
+            postings: self.target_min_postings(),
+            bloom: &self.target_bloom,
+        }
+    }
+
+    /// Hoisted decoy minimizer table slices + blocked Bloom filter.
+    #[inline]
+    pub(crate) fn decoy_minimizer_tables(&self) -> MinimizerTables<'_> {
+        MinimizerTables {
+            bucket_bits: self.header.decoy_bucket_bits,
+            offsets: self.decoy_min_bucket_offsets(),
+            keys: self.decoy_min_keys(),
+            slots: self.decoy_min_slots(),
+            postings: self.decoy_min_postings(),
+            bloom: &self.decoy_bloom,
+        }
     }
 
     /// Look up a target minimizer hash in O(1) bucket probe with inline 1-hit fast path.
@@ -865,15 +1154,16 @@ impl MmapIndex {
         let key_lo = (hash >> bits) as u32;
         let s = offsets[b_idx] as usize;
         let e = offsets[b_idx + 1] as usize;
-        let entry = *find_in_bucket(&self.target_min_buckets()[s..e], key_lo)?;
-        let has_decoy = entry.has_decoy();
-        if !entry.is_multi() {
+        let rel = find_in_bucket_idx(&self.target_min_keys()[s..e], key_lo)?;
+        let slot = self.target_min_slots()[s + rel];
+        let has_decoy = slot.has_decoy();
+        if !slot.is_multi() {
             Some(MinimizerLookup::Inline {
-                hit: entry.inline_hit(),
+                hit: slot.inline_hit(),
                 has_decoy,
             })
         } else {
-            let (ps, pe) = entry.multi_range();
+            let (ps, pe) = slot.multi_range();
             Some(MinimizerLookup::Multi {
                 postings: &self.target_min_postings()[ps..pe],
                 has_decoy,
@@ -890,14 +1180,15 @@ impl MmapIndex {
         let key_lo = (hash >> bits) as u32;
         let s = offsets[b_idx] as usize;
         let e = offsets[b_idx + 1] as usize;
-        let entry = *find_in_bucket(&self.decoy_min_buckets()[s..e], key_lo)?;
-        if !entry.is_multi() {
+        let rel = find_in_bucket_idx(&self.decoy_min_keys()[s..e], key_lo)?;
+        let slot = self.decoy_min_slots()[s + rel];
+        if !slot.is_multi() {
             Some(MinimizerLookup::Inline {
-                hit: entry.inline_hit(),
+                hit: slot.inline_hit(),
                 has_decoy: true,
             })
         } else {
-            let (ps, pe) = entry.multi_range();
+            let (ps, pe) = slot.multi_range();
             Some(MinimizerLookup::Multi {
                 postings: &self.decoy_min_postings()[ps..pe],
                 has_decoy: true,
@@ -906,8 +1197,59 @@ impl MmapIndex {
     }
 
     #[inline]
+    pub fn target_ambig_runs(&self) -> &[AmbigRunRecord] {
+        bytemuck::cast_slice(self.section_bytes(SectionTag::TargetAmbigRuns))
+    }
+
+    #[inline]
+    pub fn has_ambig_runs(&self) -> bool {
+        (self.header.flags & FLAG_HAS_AMBIG_RUNS) != 0
+    }
+
+    #[inline]
+    fn is_target_base_ambig(&self, target_id: u32, local_offset: u32) -> bool {
+        let runs = self.target_ambig_runs();
+        if runs.is_empty() {
+            return false;
+        }
+        let p = runs.partition_point(|r| (r.target_id, r.local_start) <= (target_id, local_offset));
+        if p == 0 {
+            return false;
+        }
+        let r = &runs[p - 1];
+        r.target_id == target_id && local_offset < r.local_start.saturating_add(r.len)
+    }
+
+    fn apply_ambig_mask(&self, target_id: u32, local_start: u32, dst: &mut [u8]) {
+        let runs = self.target_ambig_runs();
+        if runs.is_empty() || dst.is_empty() {
+            return;
+        }
+        let slice_end = local_start.saturating_add(dst.len() as u32);
+        let mut idx = runs.partition_point(|r| r.target_id < target_id);
+        while idx < runs.len() && runs[idx].target_id == target_id {
+            let r = &runs[idx];
+            if r.local_start >= slice_end {
+                break;
+            }
+            let r_end = r.local_start.saturating_add(r.len);
+            if r_end > local_start {
+                let ov_s = r.local_start.max(local_start) - local_start;
+                let ov_e = r_end.min(slice_end) - local_start;
+                for b in &mut dst[ov_s as usize..ov_e as usize] {
+                    *b = b'N';
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    #[inline]
     pub fn target_base(&self, target_id: u32, local_offset: u32) -> u8 {
         let t = &self.targets()[target_id as usize];
+        if (t.flags & TargetRecord::FLAG_HAS_AMBIG) != 0 && self.is_target_base_ambig(target_id, local_offset) {
+            return b'N';
+        }
         get_2bit_ascii(self.target_seq_2bit(), t.seq_offset + local_offset as u64)
     }
 
@@ -915,11 +1257,18 @@ impl MmapIndex {
     pub fn unpack_target_slice(&self, target_id: u32, local_start: u32, len: usize, dst: &mut Vec<u8>) {
         let t = &self.targets()[target_id as usize];
         unpack_2bit_into(self.target_seq_2bit(), t.seq_offset + local_start as u64, len, dst);
+        if (t.flags & TargetRecord::FLAG_HAS_AMBIG) != 0 {
+            self.apply_ambig_mask(target_id, local_start, dst);
+        }
     }
 
     pub fn target_sequence(&self, target_id: u32) -> Vec<u8> {
         let t = &self.targets()[target_id as usize];
-        unpack_2bit(self.target_seq_2bit(), t.seq_offset, t.seq_len as usize)
+        let mut out = unpack_2bit(self.target_seq_2bit(), t.seq_offset, t.seq_len as usize);
+        if (t.flags & TargetRecord::FLAG_HAS_AMBIG) != 0 {
+            self.apply_ambig_mask(target_id, 0, &mut out);
+        }
+        out
     }
 
     #[inline]
@@ -963,19 +1312,20 @@ impl MmapIndex {
     }
 }
 
+/// Probe a strictly sorted per-bucket `u32` `key_lo` slice (4 B/key: up to 32 keys per
+/// 128-byte Apple Silicon cache line). Returns the relative index inside `keys`, touching
+/// `MinSlot` only on an exact key hit.
 #[inline]
-fn find_in_bucket(slice: &[MinBucketEntry], key_lo: u32) -> Option<&MinBucketEntry> {
-    if slice.len() <= 8 {
-        for e in slice {
-            if e.key_lo == key_lo {
-                return Some(e);
+pub(crate) fn find_in_bucket_idx(keys: &[u32], key_lo: u32) -> Option<usize> {
+    if keys.len() <= 16 {
+        for (i, &k) in keys.iter().enumerate() {
+            if k < key_lo {
+                continue;
             }
+            return (k == key_lo).then_some(i);
         }
         None
     } else {
-        slice
-            .binary_search_by_key(&key_lo, |e| e.key_lo)
-            .ok()
-            .map(|i| &slice[i])
+        keys.binary_search(&key_lo).ok()
     }
 }

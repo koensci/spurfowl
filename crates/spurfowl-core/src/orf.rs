@@ -4,7 +4,7 @@
 //! Reconstructs canonical coding transcripts directly from GTF2.2 paired with `.sidx`'s
 //! 2-bit packed `TargetSeq2Bit` (zero external genome FASTA needed at runtime!).
 
-use crate::error::Result;
+use crate::error::{Result, SpurfowlError};
 use crate::index::build::extract_gtf_attr;
 use crate::index::MmapIndex;
 use crate::seq::{canonical_chrom, complement_base};
@@ -175,7 +175,8 @@ struct RawTx {
     gene_name: String,
     tx_id: String,
     is_pos: bool,
-    is_mane_or_canonical: bool,
+    is_mane_select: bool,
+    is_ensembl_canonical: bool,
     exons: Vec<(u32, u32)>,
     cds: Vec<(u32, u32)>,
 }
@@ -192,11 +193,11 @@ impl OrfAnnotator {
     /// Build canonical transcript models from a GTF2.2 file (plain or `.gz`) using `.sidx`'s
     /// 2-bit target sequences (zero genome FASTA required!).
     pub fn from_gtf(gtf_path: &Path, idx: &MmapIndex) -> Result<Self> {
-        let mut f = File::open(gtf_path)?;
+        let mut f = File::open(gtf_path).map_err(|e| SpurfowlError::io_path(gtf_path, e))?;
         let mut magic = [0u8; 2];
-        let n = f.read(&mut magic)?;
+        let n = f.read(&mut magic).map_err(|e| SpurfowlError::io_path(gtf_path, e))?;
         let is_gz = n >= 2 && magic == [0x1f, 0x8b];
-        let f2 = File::open(gtf_path)?;
+        let f2 = File::open(gtf_path).map_err(|e| SpurfowlError::io_path(gtf_path, e))?;
         let reader: Box<dyn BufRead> = if is_gz {
             Box::new(BufReader::with_capacity(256 * 1024, MultiGzDecoder::new(f2)))
         } else {
@@ -224,7 +225,7 @@ impl OrfAnnotator {
                 Some(f) => f,
                 None => continue,
             };
-            if feat != "exon" && feat != "CDS" && feat != "stop_codon" {
+            if feat != "transcript" && feat != "exon" && feat != "CDS" && feat != "stop_codon" {
                 continue;
             }
             let start: u32 = match cols.next().and_then(|v| v.parse().ok()) {
@@ -252,30 +253,35 @@ impl OrfAnnotator {
             let gene_name = extract_gtf_attr(attrs, "gene_name")
                 .or_else(|| extract_gtf_attr(attrs, "gene_id"))
                 .unwrap_or_else(|| tx_id.clone());
-            let is_canon_tag =
-                attrs.contains("MANE_Select") || attrs.contains("Ensembl_canonical");
+            let is_mane = attrs.contains("MANE_Select");
+            let is_canon = attrs.contains("Ensembl_canonical");
 
             let entry = txs.entry(tx_id.clone()).or_insert_with(|| RawTx {
                 chrom_id: cid,
                 gene_name,
                 tx_id,
                 is_pos: strand != "-",
-                is_mane_or_canonical: is_canon_tag,
+                is_mane_select: is_mane,
+                is_ensembl_canonical: is_canon,
                 exons: Vec::new(),
                 cds: Vec::new(),
             });
-            if is_canon_tag {
-                entry.is_mane_or_canonical = true;
+            if is_mane {
+                entry.is_mane_select = true;
+            }
+            if is_canon {
+                entry.is_ensembl_canonical = true;
             }
             if feat == "exon" {
                 entry.exons.push((start, end));
-            } else {
+            } else if feat == "CDS" || feat == "stop_codon" {
                 // Include GENCODE `stop_codon` alongside `CDS` so `StopLost` variants are detected!
                 entry.cds.push((start, end));
             }
         }
 
-        // Select one canonical transcript per (chrom_id, gene_name): prefer MANE/canonical, longest CDS, longest exons, deterministic tx_id
+        // Select one canonical transcript per (chrom_id, gene_name):
+        // strictly prioritize MANE_Select > Ensembl_canonical > longest CDS > longest exons > deterministic tx_id
         let mut best_per_gene: FxHashMap<(u32, String), RawTx> = FxHashMap::default();
         for (_, mut rt) in txs {
             if rt.exons.is_empty() && !rt.cds.is_empty() {
@@ -292,8 +298,19 @@ impl OrfAnnotator {
                 Some(old) => {
                     let old_cds_len: u32 = old.cds.iter().map(|&(s, e)| e - s + 1).sum();
                     let old_exon_len: u32 = old.exons.iter().map(|&(s, e)| e - s + 1).sum();
-                    (rt.is_mane_or_canonical, new_cds_len, new_exon_len, std::cmp::Reverse(&rt.tx_id))
-                        > (old.is_mane_or_canonical, old_cds_len, old_exon_len, std::cmp::Reverse(&old.tx_id))
+                    (
+                        rt.is_mane_select,
+                        rt.is_ensembl_canonical,
+                        new_cds_len,
+                        new_exon_len,
+                        std::cmp::Reverse(&rt.tx_id),
+                    ) > (
+                        old.is_mane_select,
+                        old.is_ensembl_canonical,
+                        old_cds_len,
+                        old_exon_len,
+                        std::cmp::Reverse(&old.tx_id),
+                    )
                 }
             };
             if replace {
@@ -338,24 +355,23 @@ impl OrfAnnotator {
             let mut tx_seq = Vec::new();
             exon_tx_offsets.push(0);
             let mut exon_buf = Vec::new();
-            let seq_2bit = idx.target_seq_2bit();
             for &(es, ee) in &exons_tx_order {
                 let exon_len = (ee.saturating_sub(es) + 1) as usize;
                 exon_buf.clear();
                 exon_buf.resize(exon_len, b'N');
-                // Fast per-exon slice unpacking from overlapping targets (avoids per-base binary search!)
+                // Fast per-exon slice unpacking from overlapping targets (respects N-base ambig mask!)
                 let mut ti = c_tgts.partition_point(|t| t.padded_end < es);
                 while ti < c_tgts.len() && c_tgts[ti].padded_start <= ee {
+                    let global_tid = c_rec.first_target + ti as u32;
                     let t = &c_tgts[ti];
                     let ov_s = es.max(t.padded_start);
                     let ov_e = ee.min(t.padded_end);
                     if ov_s <= ov_e {
                         let dst_s = (ov_s - es) as usize;
-                        let local_s = (ov_s - t.padded_start) as u64;
+                        let local_s = ov_s - t.padded_start;
                         let n_bp = (ov_e - ov_s + 1) as usize;
                         for k in 0..n_bp {
-                            exon_buf[dst_s + k] =
-                                crate::seq::get_2bit_ascii(seq_2bit, t.seq_offset + local_s + k as u64);
+                            exon_buf[dst_s + k] = idx.target_base(global_tid, local_s + k as u32);
                         }
                     }
                     ti += 1;
@@ -668,9 +684,15 @@ fn annotate_on_tx(
             String::from_utf8_lossy(&a_tx)
         )
     } else if a_len == 1 && r_len > 1 {
-        // Pure VCF deletion: on + strand anchor is at index 0; on - strand anchor is at the END!
+        // Pure VCF deletion: apply HGVS 3'-rule right-shift in transcript orientation!
         let del_bp = r_len - 1;
-        let del_s_off = if tx.is_pos { mut_start_tx + 1 } else { mut_start_tx };
+        let mut del_s_off = if tx.is_pos { mut_start_tx + 1 } else { mut_start_tx };
+        while del_s_off + del_bp < tx.tx_seq.len()
+            && tx.tx_seq[del_s_off] != b'N'
+            && tx.tx_seq[del_s_off] == tx.tx_seq[del_s_off + del_bp]
+        {
+            del_s_off += 1;
+        }
         let del_e_off = del_s_off + del_bp - 1;
         if del_bp == 1 {
             format!("c.{}del", fmt_cpos(del_s_off))
@@ -678,19 +700,39 @@ fn annotate_on_tx(
             format!("c.{}_{}del", fmt_cpos(del_s_off), fmt_cpos(del_e_off))
         }
     } else if r_len == 1 && a_len > 1 {
-        if tx.is_pos {
-            format!(
-                "c.{}_{}ins{}",
-                fmt_cpos(mut_start_tx),
-                fmt_cpos(mut_start_tx + 1),
-                String::from_utf8_lossy(&a_tx[1..])
-            )
+        // Pure VCF insertion: apply HGVS 3'-rule right-shift & emit `dup` when duplicating preceding bases!
+        let mut ins_seq: Vec<u8> = if tx.is_pos {
+            a_tx[1..].to_vec()
+        } else {
+            a_tx[..a_len - 1].to_vec()
+        };
+        let mut ins_pos = if tx.is_pos { mut_start_tx + 1 } else { mut_start_tx };
+        while ins_pos < tx.tx_seq.len()
+            && !ins_seq.is_empty()
+            && tx.tx_seq[ins_pos] != b'N'
+            && tx.tx_seq[ins_pos] == ins_seq[0]
+        {
+            let first = ins_seq.remove(0);
+            ins_seq.push(first);
+            ins_pos += 1;
+        }
+        let ilen = ins_seq.len();
+        if ilen > 0
+            && ins_pos >= ilen
+            && !ins_seq.contains(&b'N')
+            && tx.tx_seq[ins_pos - ilen..ins_pos] == ins_seq[..]
+        {
+            if ilen == 1 {
+                format!("c.{}dup", fmt_cpos(ins_pos - 1))
+            } else {
+                format!("c.{}_{}dup", fmt_cpos(ins_pos - ilen), fmt_cpos(ins_pos - 1))
+            }
         } else {
             format!(
                 "c.{}_{}ins{}",
-                fmt_cpos(mut_start_tx.saturating_sub(1)),
-                fmt_cpos(mut_start_tx),
-                String::from_utf8_lossy(&a_tx[..a_len - 1])
+                fmt_cpos(ins_pos.saturating_sub(1)),
+                fmt_cpos(ins_pos),
+                String::from_utf8_lossy(&ins_seq)
             )
         }
     } else {
@@ -704,7 +746,11 @@ fn annotate_on_tx(
 
     // Build mutated transcript sequence
     if mut_start_tx + r_tx.len() > tx.tx_seq.len() {
-        out.consequence = CodingConsequence::Missense;
+        out.consequence = if mut_start_tx < cds_end {
+            CodingConsequence::StopLost
+        } else {
+            CodingConsequence::Utr3
+        };
         return out;
     }
     let mut mut_tx = Vec::with_capacity(tx.tx_seq.len() + a_tx.len());

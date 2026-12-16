@@ -800,6 +800,8 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
                 on_core_target_reads,
                 on_padded_only_reads,
                 low_mapq_reads,
+                arena_evicted_tiles: 0,
+                arena_dropped_reads: 0,
                 insert_hist,
             },
         },

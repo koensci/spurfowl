@@ -1,6 +1,7 @@
-//! Zero-copy `mmap` `.sidx` v1 padded-target + whole-genome competitive decoy index
-//! with exact 1-bit `TargetCoreBitmap`, per-exon `CoreIntervals`, inline single-hit
-//! minimizer bucket slots, and embedded `MsiLoci`.
+//! Zero-copy `mmap` `.sidx` v3 padded-target + whole-genome competitive decoy index
+//! with exact 1-bit `TargetCoreBitmap`, per-exon `CoreIntervals`, cache-compact SoA
+//! minimizer tables (`u32` offsets + `u32` keys + inline single-hit `MinSlot`), sparse
+//! `TargetAmbigRuns` (`N` mask), and embedded `MsiLoci`.
 
 pub mod build;
 pub mod format;
@@ -10,8 +11,8 @@ pub use build::{
     IndexBuildStats, TargetIntervalInput,
 };
 pub use format::{
-    ChromRecord, CoreIntervalRecord, DecoyRecord, IndexHeader, MinBucketEntry, MinimizerLookup,
-    MmapIndex, MsiLocusRecord, PackedSeedHit, SectionEntry, SectionTag, StrRef, TargetRecord,
-    FLAG_HAS_DECOYS, FLAG_HAS_MSI_LOCI, FLAG_HAS_SECTION_CRC32, SLOT_HAS_DECOY_BIT,
-    SLOT_MULTI_BIT, SIDX_MAGIC, SIDX_VERSION,
+    AmbigRunRecord, ChromRecord, CoreIntervalRecord, DecoyRecord, IndexHeader, MinSlot,
+    MinimizerLookup, MmapIndex, MsiLocusRecord, PackedSeedHit, SectionEntry, SectionTag, StrRef,
+    TargetRecord, FLAG_HAS_AMBIG_RUNS, FLAG_HAS_DECOYS, FLAG_HAS_MSI_LOCI, FLAG_HAS_SECTION_CRC32,
+    SIDX_MAGIC, SIDX_VERSION, SLOT_HAS_DECOY_BIT, SLOT_MULTI_BIT,
 };

@@ -261,7 +261,7 @@ impl CnvPonBaseline {
             let cols: Vec<&str> = s.split('\t').collect();
             if !header_parsed && cols.first().is_some_and(|c| *c == "Target_ID") {
                 let n_samples = cols.len().saturating_sub(4);
-                rows = vec![vec![0.0f64; expected_targets]; n_samples];
+                rows = vec![vec![f64::NAN; expected_targets]; n_samples];
                 header_parsed = true;
                 continue;
             }
@@ -269,7 +269,7 @@ impl CnvPonBaseline {
             if cols.len() >= 5 {
                 if rows.is_empty() {
                     let n_samples = cols.len().saturating_sub(4);
-                    rows = vec![vec![0.0f64; expected_targets]; n_samples];
+                    rows = vec![vec![f64::NAN; expected_targets]; n_samples];
                 }
                 let tid: usize = match cols[0].parse() {
                     Ok(v) if v < expected_targets => v,
@@ -277,7 +277,7 @@ impl CnvPonBaseline {
                 };
                 for (si, &val_s) in cols[4..].iter().enumerate() {
                     if let Some(row) = rows.get_mut(si) {
-                        row[tid] = val_s.parse().unwrap_or(0.0);
+                        row[tid] = val_s.parse().unwrap_or(f64::NAN);
                     }
                 }
             }
@@ -292,6 +292,56 @@ impl CnvPonBaseline {
                 has_reference_baseline: false,
             })
         }
+    }
+
+    /// Load a CNV PoN TSV and strictly validate that `Chrom`, `Start`, and `End` match `idx`.
+    pub fn from_tsv_for_index(path: &Path, idx: &MmapIndex) -> Result<Self> {
+        let mut f = File::open(path).map_err(|e| crate::error::SpurfowlError::io_path(path, e))?;
+        let mut magic = [0u8; 2];
+        let n = f.read(&mut magic).map_err(|e| crate::error::SpurfowlError::io_path(path, e))?;
+        let is_gz = n >= 2 && magic == [0x1f, 0x8b];
+        let f2 = File::open(path).map_err(|e| crate::error::SpurfowlError::io_path(path, e))?;
+        let reader: Box<dyn BufRead> = if is_gz {
+            Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(f2)))
+        } else {
+            Box::new(BufReader::new(f2))
+        };
+        let targets = idx.targets();
+        let mut checked = 0usize;
+        let mut mismatched = 0usize;
+        for line_res in reader.lines() {
+            let line = line_res?;
+            let s = line.trim();
+            if s.is_empty() || s.starts_with('#') || s.starts_with("Target_ID\t") {
+                continue;
+            }
+            let cols: Vec<&str> = s.split('\t').collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let Ok(tid) = cols[0].parse::<usize>() else {
+                continue;
+            };
+            let Some(t) = targets.get(tid) else {
+                mismatched += 1;
+                checked += 1;
+                continue;
+            };
+            let cname = idx.chrom_name(t.chrom_id);
+            let s_ok = cols[2].parse::<u32>().ok() == Some(t.core_start);
+            let e_ok = cols[3].parse::<u32>().ok() == Some(t.core_end);
+            checked += 1;
+            if cols[1] != cname || !s_ok || !e_ok {
+                mismatched += 1;
+            }
+        }
+        if checked == 0 || mismatched > 0 {
+            return Err(crate::error::SpurfowlError::Mismatch(format!(
+                "CNV PoN {} does not match .sidx target coordinates ({mismatched}/{checked} targets mismatched)",
+                path.display()
+            )));
+        }
+        Self::from_tsv(path, targets.len())
     }
 }
 
@@ -679,8 +729,15 @@ pub fn call_cnv_and_purity_full(
         ploidy = pl2;
     }
 
-    let focal_events =
-        detect_focal_gene_events(idx, &log2r, normal_profile, has_ref_baseline, skip_chry);
+    let focal_events = detect_focal_gene_events(
+        idx,
+        &log2r,
+        normal_profile,
+        has_ref_baseline,
+        purity,
+        ploidy,
+        skip_chry,
+    );
 
     CnvReport {
         segments,
@@ -853,6 +910,8 @@ fn detect_focal_gene_events(
     log2r: &[f64],
     normal_profile: Option<&ProfileResult>,
     has_ref_baseline: bool,
+    purity: f64,
+    ploidy: f64,
     skip_chry: bool,
 ) -> Vec<FocalCnvEvent> {
     let mut by_gene: FxHashMap<(u32, String), (u32, u32, Vec<usize>)> = FxHashMap::default();
@@ -877,34 +936,39 @@ fn detect_focal_gene_events(
     }
 
     let targets = idx.targets();
+    let alpha = purity.clamp(0.15, 1.0);
+    let psi = ploidy.clamp(1.2, 6.0);
+    let denom = alpha * psi + (1.0 - alpha) * 2.0;
+    let amp_cn_thresh = (psi * 2.5).max(5.0);
     let mut events = Vec::new();
     for ((cid, gene), (start, end, tids)) in by_gene {
         let mean_lr = tids.iter().map(|&i| log2r[i]).sum::<f64>() / tids.len().max(1) as f64;
-        let event_type = if mean_lr >= 1.35 {
+        // Invert purity/ploidy-aware log2R model:
+        //   2^mean_lr = (alpha * CN + (1 - alpha) * 2) / (alpha * ploidy + (1 - alpha) * 2)
+        let cn = ((2.0f64.powf(mean_lr) * denom - (1.0 - alpha) * 2.0) / alpha).clamp(0.0, 50.0);
+        // Require a matched normal (>=10x mean depth on this gene) or PoN reference baseline
+        // confirming capture before calling focal CNVs so uncaptured/unevenly captured exons
+        // never flood baseline-free single-sample runs with false Focal_Amp or Focal_HomDel calls!
+        let has_valid_baseline = if let Some(np) = normal_profile {
+            let norm_dp: f64 = tids
+                .iter()
+                .map(|&i| np.target_base_counts[i] as f64 / targets[i].seq_len.max(1) as f64)
+                .sum::<f64>()
+                / tids.len().max(1) as f64;
+            norm_dp >= 10.0
+        } else {
+            has_ref_baseline
+        };
+        let event_type = if !has_valid_baseline {
+            None
+        } else if cn >= amp_cn_thresh && mean_lr >= 0.80 {
             Some("Focal_Amp")
-        } else if mean_lr <= -1.60 {
-            // Guard against single-target capture dropout in tumor-only mode:
-            // require >= 2 targets OR a reference/PoN baseline confirming normal capture!
-            let normal_captured = if let Some(np) = normal_profile {
-                let norm_dp: f64 = tids
-                    .iter()
-                    .map(|&i| np.target_base_counts[i] as f64 / targets[i].seq_len.max(1) as f64)
-                    .sum::<f64>()
-                    / tids.len().max(1) as f64;
-                norm_dp >= 10.0
-            } else {
-                has_ref_baseline
-            };
-            if tids.len() >= 2 || normal_captured {
-                Some("Focal_HomDel")
-            } else {
-                None
-            }
+        } else if cn <= 0.65 && mean_lr <= -0.60 {
+            Some("Focal_HomDel")
         } else {
             None
         };
         if let Some(et) = event_type {
-            let cn = (2.0 * 2.0f64.powf(mean_lr)).clamp(0.0, 50.0);
             events.push(FocalCnvEvent {
                 chrom: idx.chrom_name(cid).to_owned(),
                 start,
