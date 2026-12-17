@@ -822,6 +822,7 @@ mod tests {
             active_haplotypes: Vec::new(),
             indel_hints: FxHashMap::default(),
             tracked_sites: FxHashMap::default(),
+            builtin_fp_counts: Vec::new(),
             msi_counts: Vec::new(),
             microbial_accum: MicrobialAccum::new(0),
             qc,

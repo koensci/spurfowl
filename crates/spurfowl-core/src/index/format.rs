@@ -935,6 +935,32 @@ impl MmapIndex {
     }
 
     #[inline]
+    pub fn file_size_bytes(&self) -> usize {
+        self.mmap.len()
+    }
+
+    /// Explicitly verify CRC32 checksums of all `.sidx` sections in parallel via Rayon.
+    pub fn verify_section_crcs(&self) -> Result<()> {
+        if (self.header.flags & FLAG_HAS_SECTION_CRC32) == 0 {
+            return Ok(());
+        }
+        let raw: &[u8] = &self.mmap;
+        self.sections.par_iter().try_for_each(|entry| {
+            let start = entry.byte_offset as usize;
+            let end = start + entry.byte_len as usize;
+            let got = crc32fast::hash(&raw[start..end]);
+            if got != entry.crc32 {
+                let tag = SectionTag::from_u32(entry.tag);
+                return Err(SpurfowlError::InvalidIndex(format!(
+                    "section {:?} CRC32 mismatch (got {got:#010x}, expected {:#010x})",
+                    tag, entry.crc32
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    #[inline]
     pub fn string_pool(&self) -> &[u8] {
         self.section_bytes(SectionTag::StringPool)
     }

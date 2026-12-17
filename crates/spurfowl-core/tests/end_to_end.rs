@@ -1065,6 +1065,7 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
         active_haplotypes: Vec::new(),
         indel_hints: FxHashMap::default(),
         tracked_sites: tracked,
+        builtin_fp_counts: Vec::new(),
         msi_counts: vec![MsiLocusCounts::default(); idx.msi_loci().len()],
         microbial_accum: MicrobialAccum::default(),
         qc: StreamQcStats::default(),

@@ -1,7 +1,8 @@
-//! End-to-end CLI binary integration test exercising all 6 `spurfowl` subcommands:
-//! `index`, `build-db`, `inspect-db`, `profile` (paired `-1/-2`, `--emit-profile`, and
-//! `--interleaved -` stdin piping), `somatic`/`compare` (both raw FASTQs and `.sprof` checkpoints),
-//! and `cohort-qc` (mixed FASTQ + `.sprof` manifest + `-t 1` vs `-t 8` bitwise determinism).
+//! End-to-end CLI binary integration test exercising all 7 unified `spurfowl` subcommands:
+//! `index`, `inspect-index`, `build-db` (`.gann v1`), `inspect-db`, `profile` (paired `-1/-2`,
+//! `--emit-profile`, `.fp_sites.tsv.gz`, unified `.qc.tsv`, and `--interleaved -` stdin piping),
+//! `compare` (both raw FASTQs and `.sprof` checkpoints), and `cohort-qc` (both cross-assay
+//! `.fp_sites.tsv.gz`/`.qc.tsv` merge and WES batch + CNV PoN + `-t 1` vs `-t 8` bitwise determinism).
 
 use flate2::read::MultiGzDecoder;
 use std::fs::File;
@@ -82,7 +83,26 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     );
     assert!(sidx_path.exists());
 
-    // 3. `spurfowl build-db` + `spurfowl inspect-db`
+    // 2b. `spurfowl inspect-index --verify-crc`
+    let st_iidx = Command::new(spurfowl_bin())
+        .args([
+            "inspect-index",
+            "-x",
+            sidx_path.to_str().unwrap(),
+            "--verify-crc",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st_iidx.status.success(),
+        "spurfowl inspect-index failed: {}",
+        String::from_utf8_lossy(&st_iidx.stderr)
+    );
+    let iidx_stdout = String::from_utf8_lossy(&st_iidx.stdout);
+    assert!(iidx_stdout.contains("Spurfowl .sidx v3"), "unexpected inspect-index output: {iidx_stdout}");
+    assert!(iidx_stdout.contains("CRC32 verified"), "expected CRC32 verified: {iidx_stdout}");
+
+    // 3. `spurfowl build-db` (canonical `.gann v1`) + `spurfowl inspect-db --verify-crc`
     let gnomad_path = dir.path().join("gnomad.tsv");
     {
         let mut w = BufWriter::new(File::create(&gnomad_path).unwrap());
@@ -95,7 +115,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         }
         w.flush().unwrap();
     }
-    let sann_path = dir.path().join("db_dir/panel.sann");
+    let gann_path = dir.path().join("db_dir/panel.gann");
     let st = Command::new(spurfowl_bin())
         .args([
             "build-db",
@@ -104,7 +124,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
             "--gnomad",
             gnomad_path.to_str().unwrap(),
             "-o",
-            sann_path.to_str().unwrap(),
+            gann_path.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -118,14 +138,16 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         .args([
             "inspect-db",
             "-d",
-            sann_path.to_str().unwrap(),
+            gann_path.to_str().unwrap(),
             "-x",
             sidx_path.to_str().unwrap(),
+            "--verify-crc",
         ])
         .output()
         .unwrap();
-    assert!(st.status.success(), "inspect-db failed");
+    assert!(st.status.success(), "inspect-db failed: {}", String::from_utf8_lossy(&st.stderr));
     let inspect_stdout = String::from_utf8_lossy(&st.stdout);
+    assert!(inspect_stdout.contains("genomics-rs .gann v1"), "expected .gann v1 format label: {inspect_stdout}");
     assert!(inspect_stdout.contains("CRC32 OK"));
     assert!(inspect_stdout.contains("mismatches=0"));
 
@@ -174,7 +196,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         .args([
             "-t", "1", "profile",
             "-x", sidx_path.to_str().unwrap(),
-            "-d", sann_path.to_str().unwrap(),
+            "-d", gann_path.to_str().unwrap(),
             "--gtf", gtf_path.to_str().unwrap(),
             "--mode", "germline",
             "-1", t_r1.to_str().unwrap(),
@@ -190,7 +212,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         .args([
             "-t", "8", "profile",
             "-x", sidx_path.to_str().unwrap(),
-            "-d", sann_path.to_str().unwrap(),
+            "-d", gann_path.to_str().unwrap(),
             "--gtf", gtf_path.to_str().unwrap(),
             "--mode", "germline",
             "-1", t_r1.to_str().unwrap(),
@@ -201,10 +223,11 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         .unwrap();
     assert!(st8.status.success(), "profile -t 8 failed: {}", String::from_utf8_lossy(&st8.stderr));
 
-    // Check every expected output file exists and `-t 1 == -t 8` bitwise!
+    // Check every expected output file exists (including `.fp_sites.tsv.gz`) and `-t 1 == -t 8` bitwise!
     for suf in [
         ".variants.vcf.gz",
         ".variants.tsv.gz",
+        ".fp_sites.tsv.gz",
         ".cnv.tsv.gz",
         ".cnv.segments.tsv",
         ".cnv.focal.tsv",
@@ -221,13 +244,29 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
             assert_eq!(std::fs::read_to_string(&p1).unwrap(), std::fs::read_to_string(&p8).unwrap(), "determinism mismatch on {suf}");
         }
     }
+    // Verify unified `.qc.tsv` starts with exact 10 canonical columns
+    let tum_qc = std::fs::read_to_string(dir.path().join("prof_t1/TUM.qc.tsv")).unwrap();
+    assert!(
+        tum_qc.starts_with("Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\t"),
+        "Unified .qc.tsv must start with the 10 canonical leading columns:\n{tum_qc}"
+    );
+    // Verify `.fp_sites.tsv.gz` has bare chrom schema & SAMv1 BGZF 28-byte EOF block
+    let fp_raw = std::fs::read(dir.path().join("prof_t1/TUM.fp_sites.tsv.gz")).unwrap();
+    const BGZF_EOF: [u8; 28] = [
+        0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02,
+        0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(fp_raw.ends_with(&BGZF_EOF), ".fp_sites.tsv.gz must end with SAMv1 BGZF EOF");
+    let fp_txt = read_gz_to_string(&dir.path().join("prof_t1/TUM.fp_sites.tsv.gz"));
+    assert!(fp_txt.starts_with("Chrom\tPos\tGT\tVAF\tDP\n"));
+    assert!(fp_txt.contains("\n1\t1520\t"), "Expected bare chrom `1` in .fp_sites.tsv.gz:\n{fp_txt}");
 
     // Emit normal checkpoint with --keep-singletons!
     let st_n = Command::new(spurfowl_bin())
         .args([
             "-t", "4", "profile",
             "-x", sidx_path.to_str().unwrap(),
-            "-d", sann_path.to_str().unwrap(),
+            "-d", gann_path.to_str().unwrap(),
             "--keep-singletons",
             "-1", n_r1.to_str().unwrap(),
             "-2", n_r2.to_str().unwrap(),
@@ -272,14 +311,14 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     let pipe_qc = std::fs::read_to_string(dir.path().join("stdin_run/PIPE.qc.tsv")).unwrap();
     assert!(pipe_qc.contains("\t30\t100.00\t"), "Expected 30 mapped stdin fragments in QC: {pipe_qc}");
 
-    // 7. `spurfowl somatic` from raw FASTQs vs `spurfowl compare` from `.sprof` checkpoints -> exact parity!
+    // 7. `spurfowl compare` from raw FASTQs vs `spurfowl compare` from `.sprof` checkpoints -> exact parity!
     let som_fq = dir.path().join("som_fq/PAIR");
     let som_tp = dir.path().join("som_tp/PAIR");
     let st_sfq = Command::new(spurfowl_bin())
         .args([
-            "-t", "4", "somatic",
+            "-t", "4", "compare",
             "-x", sidx_path.to_str().unwrap(),
-            "-d", sann_path.to_str().unwrap(),
+            "-d", gann_path.to_str().unwrap(),
             "--gtf", gtf_path.to_str().unwrap(),
             "--tumor-r1", t_r1.to_str().unwrap(),
             "--tumor-r2", t_r2.to_str().unwrap(),
@@ -289,13 +328,13 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         ])
         .output()
         .unwrap();
-    assert!(st_sfq.status.success(), "somatic FASTQ failed: {}", String::from_utf8_lossy(&st_sfq.stderr));
+    assert!(st_sfq.status.success(), "compare FASTQ failed: {}", String::from_utf8_lossy(&st_sfq.stderr));
 
     let st_stp = Command::new(spurfowl_bin())
         .args([
             "-t", "4", "compare",
             "-x", sidx_path.to_str().unwrap(),
-            "-d", sann_path.to_str().unwrap(),
+            "-d", gann_path.to_str().unwrap(),
             "--gtf", gtf_path.to_str().unwrap(),
             "--tumor-profile", tum_sprof.to_str().unwrap(),
             "--normal-profile", norm_sprof.to_str().unwrap(),
@@ -323,7 +362,28 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     assert!(dir.path().join("som_tp/PAIR.somatic.tmb.tsv").exists());
     assert!(dir.path().join("som_tp/PAIR.somatic.cnv.tsv.gz").exists());
 
-    // 8. `spurfowl cohort-qc` with capitalized `Sample` header, sample named `sample1` (regression guard!), and mixed FASTQ + .sprof!
+    // 8a. `spurfowl cohort-qc` cross-assay scatter/gather mode (zero -x/-d!) merging TUM + NORM `.fp_sites.tsv.gz` & `.qc.tsv`!
+    let coh_merge_out = dir.path().join("cohort_merge/run");
+    let st_cm = Command::new(spurfowl_bin())
+        .args([
+            "-t", "4", "cohort-qc",
+            "-i",
+            t_out_t1.to_str().unwrap(),
+            dir.path().join("prof_norm/NORM").to_str().unwrap(),
+            "--min-shared-sites", "10",
+            "-o", coh_merge_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_cm.status.success(), "cohort-qc cross-assay merge failed: {}", String::from_utf8_lossy(&st_cm.stderr));
+    let cm_qc = std::fs::read_to_string(dir.path().join("cohort_merge/run.cohort_qc.tsv")).unwrap();
+    assert!(cm_qc.contains("TUM\t") && cm_qc.contains("NORM\t"), "missing samples in cohort_qc.tsv:\n{cm_qc}");
+    let cm_kin = std::fs::read_to_string(dir.path().join("cohort_merge/run.cohort_kinship.tsv")).unwrap();
+    assert!(cm_kin.contains("Same_Donor_or_CellLine"), "TUM & NORM must match cross-assay kinship:\n{cm_kin}");
+    let cm_swaps = std::fs::read_to_string(dir.path().join("cohort_merge/run.cohort_swaps.tsv")).unwrap();
+    assert!(cm_swaps.contains("Same_Donor_or_CellLine"), "Expected matched pair in cohort_swaps.tsv:\n{cm_swaps}");
+
+    // 8b. `spurfowl cohort-qc` WES batch + CNV PoN mode with capitalized `Sample` header, sample named `sample1`, and mixed FASTQ + .sprof!
     let manifest_path = dir.path().join("cohort.tsv");
     {
         let mut w = BufWriter::new(File::create(&manifest_path).unwrap());
@@ -332,24 +392,25 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         writeln!(w, "sample2_sprof\t{}\t.", norm_sprof.display()).unwrap();
         w.flush().unwrap();
     }
-    let coh_dir = dir.path().join("cohort_out");
+    let coh_prefix = dir.path().join("cohort_out/wes");
     let st_coh = Command::new(spurfowl_bin())
         .args([
             "-t", "4", "cohort-qc",
             "-x", sidx_path.to_str().unwrap(),
-            "-d", sann_path.to_str().unwrap(),
+            "-d", gann_path.to_str().unwrap(),
             "-s", manifest_path.to_str().unwrap(),
-            "-o", coh_dir.to_str().unwrap(),
+            "-o", coh_prefix.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(st_coh.status.success(), "cohort-qc failed: {}", String::from_utf8_lossy(&st_coh.stderr));
-    let coh_sum = std::fs::read_to_string(coh_dir.join("cohort_summary.tsv")).unwrap();
+    assert!(st_coh.status.success(), "cohort-qc batch failed: {}", String::from_utf8_lossy(&st_coh.stderr));
+    let coh_sum = std::fs::read_to_string(dir.path().join("cohort_out/wes.cohort_qc.tsv")).unwrap();
     assert!(coh_sum.contains("sample1\t"), "sample1 must NOT be skipped by manifest parser!");
     assert!(coh_sum.contains("sample2_sprof\t"));
-    let kin = std::fs::read_to_string(coh_dir.join("cohort_pairwise_kinship.tsv")).unwrap();
+    let kin = std::fs::read_to_string(dir.path().join("cohort_out/wes.cohort_kinship.tsv")).unwrap();
     assert!(kin.contains("Same_Donor_or_CellLine"), "Tumor & Normal in cohort must match kinship: {kin}");
-    assert!(coh_dir.join("cohort_cnv_pon.tsv").exists());
+    assert!(dir.path().join("cohort_out/wes.cohort_swaps.tsv").exists());
+    assert!(dir.path().join("cohort_out/wes.cohort_cnv_pon.tsv").exists());
 
     // 9. True multi-chunk (-t 1 vs -t 4, --chunk-size 16) full byte-for-byte VCF & QC determinism!
     let det1 = dir.path().join("det_t1/S");
@@ -359,7 +420,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
             .args([
                 "-t", th, "profile",
                 "-x", sidx_path.to_str().unwrap(),
-                "-d", sann_path.to_str().unwrap(),
+                "-d", gann_path.to_str().unwrap(),
                 "--mode", "germline",
                 "--chunk-size", "16",
                 "-1", t_r1.to_str().unwrap(),
@@ -382,7 +443,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     );
     let som_fq_qc = std::fs::read_to_string(dir.path().join("som_fq/PAIR.somatic.qc.tsv")).unwrap();
     let som_tp_qc = std::fs::read_to_string(dir.path().join("som_tp/PAIR.somatic.qc.tsv")).unwrap();
-    assert!(som_fq_qc.contains("\ttrue\t"), "FASTQ somatic QC must mark Normal_Probe_Verified=true:\n{som_fq_qc}");
+    assert!(som_fq_qc.contains("\ttrue\t"), "FASTQ compare QC must mark Normal_Probe_Verified=true:\n{som_fq_qc}");
     assert!(som_tp_qc.contains("\tfalse\t"), "Checkpoint compare QC must mark Normal_Probe_Verified=false:\n{som_tp_qc}");
 
     // 10. CLI argument validation & error exit codes
@@ -393,7 +454,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     assert!(!st_bad_mode.status.success(), "--mode paired must be rejected in `profile`");
 
     let st_bad_t = Command::new(spurfowl_bin())
-        .args(["-t", "0", "inspect-db", "-d", sann_path.to_str().unwrap()])
+        .args(["-t", "0", "inspect-db", "-d", gann_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!st_bad_t.status.success(), "-t 0 must be rejected");
@@ -404,7 +465,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         .unwrap();
     assert!(!st_bad_vaf.status.success(), "--min-vaf 1.5 must be rejected");
 
-    // 11. `.sann` REF mismatch guard: build a corrupted gnomAD DB with wrong REF bases -> must fail inspect-db!
+    // 11. `.gann` REF mismatch guard: build a corrupted gnomAD DB with wrong REF bases -> must fail inspect-db & profile without --force-db, succeed with --force-db!
     let bad_gnomad = dir.path().join("bad_gnomad.tsv");
     {
         let mut w = BufWriter::new(File::create(&bad_gnomad).unwrap());
@@ -418,15 +479,81 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         }
         w.flush().unwrap();
     }
-    let bad_sann = dir.path().join("bad_ref.sann");
+    let bad_gann = dir.path().join("bad_ref.gann");
     let st_bdb = Command::new(spurfowl_bin())
-        .args(["build-db", "-x", sidx_path.to_str().unwrap(), "--gnomad", bad_gnomad.to_str().unwrap(), "-o", bad_sann.to_str().unwrap()])
+        .args(["build-db", "-x", sidx_path.to_str().unwrap(), "--gnomad", bad_gnomad.to_str().unwrap(), "-o", bad_gann.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(st_bdb.status.success());
     let st_ins = Command::new(spurfowl_bin())
-        .args(["inspect-db", "-d", bad_sann.to_str().unwrap(), "-x", sidx_path.to_str().unwrap()])
+        .args(["inspect-db", "-d", bad_gann.to_str().unwrap(), "-x", sidx_path.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(!st_ins.status.success(), "inspect-db must fail on mismatched .sann REF bases");
+    assert!(!st_ins.status.success(), "inspect-db must fail on mismatched .gann REF bases");
+    let st_force = Command::new(spurfowl_bin())
+        .args([
+            "profile",
+            "-x", sidx_path.to_str().unwrap(),
+            "-d", bad_gann.to_str().unwrap(),
+            "--force-db",
+            "-1", t_r1.to_str().unwrap(),
+            "-2", t_r2.to_str().unwrap(),
+            "-o", dir.path().join("force_ok/F").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_force.status.success(), "--force-db must override REF mismatch check: {}", String::from_utf8_lossy(&st_force.stderr));
+
+    // 12. Default built-in forensic QC (no `-d`): verifies built-in DepMap + Mycoplasma/viral/vector
+    //     QC runs automatically with `-t 1 == -t 4` determinism, `--no-qc` opts out cleanly, and
+    //     `.variants.vcf.gz` is 100% bit-identical between default built-in QC and `--no-qc`!
+    let bqc1 = dir.path().join("builtin_qc_t1/S");
+    let bqc4 = dir.path().join("builtin_qc_t4/S");
+    let noqc = dir.path().join("no_qc/S");
+    for (th, outp, extra) in [
+        ("1", &bqc1, None),
+        ("4", &bqc4, None),
+        ("4", &noqc, Some("--no-qc")),
+    ] {
+        let mut args = vec![
+            "-t", th, "profile",
+            "-x", sidx_path.to_str().unwrap(),
+            "--mode", "germline",
+            "-1", t_r1.to_str().unwrap(),
+            "-2", t_r2.to_str().unwrap(),
+            "-o", outp.to_str().unwrap(),
+        ];
+        if let Some(flag) = extra {
+            args.push(flag);
+        }
+        let st = Command::new(spurfowl_bin()).args(&args).output().unwrap();
+        assert!(st.status.success(), "builtin/no-qc run failed: {}", String::from_utf8_lossy(&st.stderr));
+    }
+    // Default built-in QC emits `.fingerprint.tsv`, `.microbial.tsv`, and `.fp_sites.tsv.gz` deterministically
+    assert!(dir.path().join("builtin_qc_t1/S.fingerprint.tsv").exists());
+    assert!(dir.path().join("builtin_qc_t1/S.microbial.tsv").exists());
+    assert!(dir.path().join("builtin_qc_t1/S.fp_sites.tsv.gz").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("builtin_qc_t1/S.qc.tsv")).unwrap(),
+        std::fs::read_to_string(dir.path().join("builtin_qc_t4/S.qc.tsv")).unwrap(),
+        "Built-in QC .qc.tsv must be identical across -t 1 vs -t 4"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("builtin_qc_t1/S.microbial.tsv")).unwrap(),
+        std::fs::read_to_string(dir.path().join("builtin_qc_t4/S.microbial.tsv")).unwrap(),
+        "Built-in QC .microbial.tsv must be identical across -t 1 vs -t 4"
+    );
+    assert_eq!(
+        read_gz_to_string(&dir.path().join("builtin_qc_t1/S.variants.vcf.gz")),
+        read_gz_to_string(&dir.path().join("no_qc/S.variants.vcf.gz")),
+        "Default built-in QC must keep .variants.vcf.gz 100% bit-identical to --no-qc"
+    );
+    // `--no-qc` skips `.fingerprint.tsv` & `.microbial.tsv` and marks Skipped in `.qc.tsv`
+    assert!(!dir.path().join("no_qc/S.fingerprint.tsv").exists());
+    assert!(!dir.path().join("no_qc/S.microbial.tsv").exists());
+    let noqc_tsv = std::fs::read_to_string(dir.path().join("no_qc/S.qc.tsv")).unwrap();
+    assert!(
+        noqc_tsv.contains("\tSkipped\tSkipped\t.\tSkipped\t"),
+        "Expected Skipped QC fields with --no-qc:\n{noqc_tsv}"
+    );
 }

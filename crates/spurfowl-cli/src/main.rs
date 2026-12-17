@@ -25,15 +25,19 @@ use spurfowl_core::compare::{
 use spurfowl_core::dedup::UmiMode;
 use spurfowl_core::fingerprint::{
     compare_genotype_vectors, extract_genotype_vector, fingerprint_dna_sample,
-    write_fingerprint_tsv, write_kinship_tsv, SampleGenotypeVector,
+    fingerprint_dna_sample_builtin, run_cross_assay_cohort_qc, write_fingerprint_tsv,
+    write_kinship_tsv, write_profile_fp_sites_tsv_gz, write_swaps_tsv, SampleGenotypeVector,
 };
 use spurfowl_core::index::{build_index_from_files, IndexBuildConfig, MmapIndex};
-use spurfowl_core::microbial::{summarize_microbial, write_microbial_tsv, DEFAULT_MICROBIAL_STRIDE_SHIFT};
+use spurfowl_core::microbial::{
+    summarize_microbial, summarize_microbial_builtin, write_microbial_tsv,
+    DEFAULT_MICROBIAL_STRIDE_SHIFT,
+};
 use spurfowl_core::orf::OrfAnnotator;
 use spurfowl_core::pileup::{pack_alt_key, pack_genomic_key, run_single_pass_profile, ProfileConfig};
 use spurfowl_core::seq::base_to_2bit;
 use spurfowl_core::sann::{
-    bind_sann_to_sidx, build_sann_from_files, BuildDbConfig, MmapAnn, SannBinding,
+    bind_sann_to_sidx, build_gann_from_files, BuildDbConfig, MmapAnn, SannBinding,
     GNOMAD_FLAG_COMMON_BAF,
 };
 use spurfowl_core::sprof::{read_sprof_with_meta, write_sprof_with_meta, SprofMeta};
@@ -93,12 +97,22 @@ enum Commands {
         decoy_min_hits: usize,
     },
 
-    /// Compile open-license DNA annotation, PoN, cell-line fingerprint, and microbial tracks into `.sann` v1.
+    /// Inspect a `.sidx` v3 index (chroms, targets, decoys, minimizers, size) with optional CRC32 verification.
+    InspectIndex {
+        /// Path to `.sidx` v3 index.
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// Re-verify all section CRC32 checksums in parallel.
+        #[arg(long = "verify-crc", default_value_t = false)]
+        verify_crc: bool,
+    },
+
+    /// Compile open-license annotation, PoN, cell-line fingerprint, and microbial tracks into canonical `.gann` v1.
     BuildDb {
-        /// Output `.sann` path.
+        /// Output `.gann` path.
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
-        /// Optional `.sidx` index to restrict gnomAD tracks to target intervals.
+        /// Optional `.sidx` index to restrict gnomAD/REDIportal tracks to target intervals.
         #[arg(short = 'x', long = "index")]
         sidx: Option<PathBuf>,
         /// Optional human reference FASTA (plain or `.gz`) for human k-mer subtraction from microbial panel.
@@ -110,6 +124,9 @@ enum Commands {
         /// Minimum gnomAD popmax AF to retain (default `1e-4`).
         #[arg(long = "min-gnomad-af", default_value_t = 1e-4)]
         min_gnomad_af: f32,
+        /// Optional REDIportal RNA-editing table TSV (plain or `.gz`).
+        #[arg(long = "rediportal")]
+        rediportal: Option<PathBuf>,
         /// Optional ClinVar VCF (retains Pathogenic / Likely_pathogenic).
         #[arg(long = "clinvar")]
         clinvar: Option<PathBuf>,
@@ -125,10 +142,13 @@ enum Commands {
         /// Optional DepMap/CCLE cell-line metadata CSV/TSV (`Model.csv`).
         #[arg(long = "cell-lines-meta")]
         cell_lines_meta: Option<PathBuf>,
-        /// Optional cell-line genotype matrix TSV.
+        /// Optional Cellosaurus synonyms TSV.
+        #[arg(long = "cellosaurus-synonyms")]
+        cellosaurus_synonyms: Option<PathBuf>,
+        /// Optional cell-line genotype matrix TSV/CSV/VCF.
         #[arg(long = "cell-lines-gt")]
         cell_lines_gt: Option<PathBuf>,
-        /// Optional custom masked regions BED.
+        /// Optional custom masked regions BED (0-based half-open).
         #[arg(long = "masked-regions")]
         masked_regions: Option<PathBuf>,
         /// Disable built-in GRCh38 MHC/HLA/Ig/TCR masks.
@@ -142,12 +162,17 @@ enum Commands {
         microbial_stride_shift: u8,
     },
 
-    /// Inspect a `.sann` v1 database and optionally verify REF-base compatibility against `.sidx`.
+    /// Inspect a `.gann` v1 (or legacy `.lann`/`.sann` v1) companion DB and optionally verify REF compatibility against `.sidx`.
     InspectDb {
+        /// Path to `.gann`, `.lann`, or `.sann` companion DB.
         #[arg(short = 'd', long = "db")]
         db: PathBuf,
+        /// Optional `.sidx` v3 index for REF-base compatibility check.
         #[arg(short = 'x', long = "index")]
         sidx: Option<PathBuf>,
+        /// Verify all section CRC32 checksums in parallel.
+        #[arg(long = "verify-crc", default_value_t = false)]
+        verify_crc: bool,
     },
 
     /// Single-sample WES / targeted DNA panel profiling (germline or tumor-only somatic).
@@ -155,7 +180,7 @@ enum Commands {
         /// Path to `.sidx` v3 index.
         #[arg(short = 'x', long = "index")]
         index: PathBuf,
-        /// Optional `.sann` v1 companion annotation/fingerprint/microbial DB.
+        /// Optional `.gann` v1 (or legacy `.lann`/`.sann`) companion annotation/fingerprint/microbial DB.
         #[arg(short = 'd', long = "db")]
         db: Option<PathBuf>,
         /// Optional GTF2.2 for zero-FASTA ORF / `c.` & `p.` HGVS / splice-site / 50-nt EJC NMD annotation.
@@ -176,7 +201,7 @@ enum Commands {
         /// Treat `-1` as interleaved paired-end FASTQ (`R1, R2, R1, R2, ...`).
         #[arg(long = "interleaved", conflicts_with = "r2")]
         interleaved: bool,
-        /// Output prefix (writes `.variants.{tsv,vcf}.gz`, `.cnv.{segments,focal}.tsv`, `.msi.tsv`, `.qc.tsv`, etc.).
+        /// Output prefix (writes `.variants.{tsv,vcf}.gz`, `.fp_sites.tsv.gz`, `.cnv.{segments,focal}.tsv`, `.msi.tsv`, `.qc.tsv`, etc.).
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
         /// Optional sample name (defaults to `-o` basename).
@@ -191,7 +216,7 @@ enum Commands {
         /// UMI barcode extraction mode (`none`, `colon`, `underscore`, `tag`, `auto`).
         #[arg(long = "umi-mode", default_value = "none")]
         umi_mode: String,
-        /// Optional `.sprof` v2 sample profile checkpoint output path (reusable in `somatic` / `cohort-qc`).
+        /// Optional `.sprof` v2 sample profile checkpoint output path (reusable in `compare` / `cohort-qc`).
         #[arg(long = "emit-profile")]
         emit_profile: Option<PathBuf>,
         /// Retain 1-read ALT observations in `.sprof` / pileup (recommended when checkpointing a normal for somatic reuse).
@@ -215,16 +240,18 @@ enum Commands {
         /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
         #[arg(long = "max-arena-mb", default_value_t = 192)]
         max_arena_mb: usize,
-        /// Allow loading a `.sann` database even if REF-base spot-check mismatches exceed 1%.
-        #[arg(long = "force-sann", default_value_t = false)]
-        force_sann: bool,
+        /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
+        #[arg(long = "force-db", default_value_t = false)]
+        force_db: bool,
+        /// Disable built-in default DepMap cell-line + Mycoplasma/viral/vector QC when `-d` is omitted.
+        #[arg(long = "no-qc", default_value_t = false)]
+        no_qc: bool,
         #[arg(long = "chunk-size", hide = true)]
         chunk_size: Option<usize>,
     },
 
     /// Paired Tumor-Normal somatic WES / panel profiling (from raw FASTQs OR `.sprof` checkpoints).
-    #[command(alias = "compare")]
-    Somatic {
+    Compare {
         #[arg(short = 'x', long = "index")]
         index: PathBuf,
         #[arg(short = 'd', long = "db")]
@@ -275,27 +302,48 @@ enum Commands {
         /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
         #[arg(long = "max-arena-mb", default_value_t = 192)]
         max_arena_mb: usize,
-        /// Allow loading a `.sann` database even if REF-base spot-check mismatches exceed 1%.
-        #[arg(long = "force-sann", default_value_t = false)]
-        force_sann: bool,
+        /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
+        #[arg(long = "force-db", default_value_t = false)]
+        force_db: bool,
+        /// Disable built-in default DepMap/microbial QC when `-d` is omitted.
+        #[arg(long = "no-qc", default_value_t = false)]
+        no_qc: bool,
         #[arg(long = "chunk-size", hide = true)]
         chunk_size: Option<usize>,
     },
 
-    /// Multi-sample cohort WES QC, pairwise sample-swap kinship, and CNV Panel-of-Normals (PoN) builder.
+    /// Unified cross-assay cohort QC & pairwise sample-swap kinship across `loris`, `spurfowl`,
+    /// and `drongo` `.fp_sites.tsv.gz` / `.qc.tsv` outputs (or on-the-fly WES batch + CNV PoN with `-x` + `-s`).
     CohortQc {
-        #[arg(short = 'x', long = "index")]
-        index: PathBuf,
-        #[arg(short = 'd', long = "db")]
-        db: Option<PathBuf>,
-        #[arg(long = "gtf")]
-        gtf: Option<PathBuf>,
-        /// Sample manifest TSV (`sample_name\tr1_path[\tr2_path]`).
-        #[arg(short = 's', long = "samples")]
-        samples: PathBuf,
-        /// Output directory.
+        /// Cross-assay inputs: directories, sample prefixes, `.fp_sites.tsv.gz`, `.qc.tsv`, or manifest files
+        /// (supports mixing `loris`, `spurfowl`, and `drongo` outputs with zero `-x`/`-d` required).
+        #[arg(short = 'i', long = "inputs", num_args = 1..)]
+        inputs: Vec<PathBuf>,
+        /// Optional positional cross-assay inputs (directories, prefixes, `.fp_sites.tsv.gz`, `.qc.tsv`, or manifests).
+        #[arg(value_name = "INPUT")]
+        positional_inputs: Vec<PathBuf>,
+        /// Output prefix (writes `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`,
+        /// plus `<out>.cohort_cnv_pon.tsv` when running `-x` + `-s` WES batch mode).
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
+        /// Minimum site depth in `.fp_sites.tsv.gz` for pairwise kinship (default `5`).
+        #[arg(long = "kinship-min-dp", default_value_t = 5)]
+        kinship_min_dp: u32,
+        /// Minimum shared sites required to classify a pairwise donor relationship (default `15`).
+        #[arg(long = "min-shared-sites", default_value_t = 15)]
+        min_shared_sites: usize,
+        /// Optional `.sidx` v3 index (enables on-the-fly WES FASTQ/`.sprof` batch profiling + CNV PoN builder with `-s`).
+        #[arg(short = 'x', long = "index")]
+        index: Option<PathBuf>,
+        /// Optional `.gann`/`.lann`/`.sann` companion DB (for `-x` + `-s` batch mode).
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Optional GTF2.2 (for `-x` + `-s` batch mode).
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
+        /// Optional sample manifest TSV (`sample_name\tr1_path[\tr2_path]` in `-x` batch mode, or prefix manifest otherwise).
+        #[arg(short = 's', long = "samples")]
+        samples: Option<PathBuf>,
         #[arg(long = "mode", default_value = "germline")]
         mode: String,
         #[arg(long = "no-dedup", default_value_t = false)]
@@ -306,9 +354,9 @@ enum Commands {
         /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
         #[arg(long = "max-arena-mb", default_value_t = 192)]
         max_arena_mb: usize,
-        /// Allow loading a `.sann` database even if REF-base spot-check mismatches exceed 1%.
-        #[arg(long = "force-sann", default_value_t = false)]
-        force_sann: bool,
+        /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
+        #[arg(long = "force-db", default_value_t = false)]
+        force_db: bool,
     },
 }
 
@@ -373,17 +421,53 @@ fn run() -> Result<()> {
             );
         }
 
+        Commands::InspectIndex { index, verify_crc } => {
+            let idx = MmapIndex::open(&index)?;
+            if verify_crc {
+                idx.verify_section_crcs()?;
+            }
+            let h = idx.header();
+            let crc_note = if verify_crc {
+                "CRC32 verified"
+            } else {
+                "CRC32 OK"
+            };
+            println!(
+                "Spurfowl .sidx v{} ({:.2} MB, {}) | k={} w={} hash_bits={} pad={}bp | chroms={} targets={} core_bp={} padded_bp={} decoys={} decoy_bp={} target_keys={} target_postings={} decoy_keys={} decoy_postings={} msi_loci={}",
+                h.format_version,
+                (idx.file_size_bytes() as f64) / (1024.0 * 1024.0),
+                crc_note,
+                h.minimizer_k,
+                h.minimizer_w,
+                h.hash_bits,
+                h.target_pad_bp,
+                h.num_chroms,
+                h.num_targets,
+                h.total_core_bp,
+                h.total_padded_bp,
+                h.num_decoys,
+                h.total_decoy_bp,
+                h.num_target_keys,
+                h.num_target_postings,
+                h.num_decoy_keys,
+                h.num_decoy_postings,
+                h.num_msi_loci,
+            );
+        }
+
         Commands::BuildDb {
             out,
             sidx,
             fasta,
             gnomad,
             min_gnomad_af,
+            rediportal,
             clinvar,
             hotspots,
             pon,
             fp_snps,
             cell_lines_meta,
+            cellosaurus_synonyms,
             cell_lines_gt,
             masked_regions,
             no_builtin_masks,
@@ -396,11 +480,13 @@ fn run() -> Result<()> {
                 fasta_path: fasta,
                 gnomad_path: gnomad,
                 min_gnomad_af,
+                rediportal_path: rediportal,
                 clinvar_path: clinvar,
                 hotspots_path: hotspots,
                 pon_path: pon,
                 fp_snps_path: fp_snps,
                 cell_lines_meta_path: cell_lines_meta,
+                cellosaurus_synonyms_path: cellosaurus_synonyms,
                 cell_lines_gt_path: cell_lines_gt,
                 masked_regions_path: masked_regions,
                 include_builtin_masks: !no_builtin_masks,
@@ -409,12 +495,13 @@ fn run() -> Result<()> {
                 ..BuildDbConfig::default()
             };
             ensure_parent_dir(&out)?;
-            let stats = build_sann_from_files(&out, &cfg)?;
+            let stats = build_gann_from_files(&out, &cfg)?;
             eprintln!(
-                "[spurfowl build-db] Built {} in {:.2}s | gnomad={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} microbial_taxa={} kmers={}",
+                "[spurfowl build-db] Built {} (.gann v1) in {:.2}s | gnomad={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} microbial_taxa={} kmers={}",
                 out.display(),
                 t0.elapsed().as_secs_f64(),
                 stats.num_gnomad_snps,
+                stats.num_redi_sites,
                 stats.num_hotspots,
                 stats.num_pon_sites,
                 stats.num_fp_snps,
@@ -425,18 +512,37 @@ fn run() -> Result<()> {
             );
         }
 
-        Commands::InspectDb { db, sidx } => {
+        Commands::InspectDb {
+            db,
+            sidx,
+            verify_crc,
+        } => {
             let ann = MmapAnn::open(&db)?;
+            if verify_crc {
+                ann.verify_section_crcs()?;
+            }
             let h = ann.header();
-            println!("Spurfowl .sann v{} verified (CRC32 OK)", h.format_version);
+            println!(
+                "{} verified ({:.2} MB, CRC32 OK)",
+                ann.format().as_str(),
+                (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
+            );
             println!("  Chroms:          {}", h.num_chroms);
             println!("  gnomAD SNPs:     {}", h.num_gnomad_snps);
+            println!("  REDIportal:      {}", ann.redi_sites().len());
             println!("  Hotspots:        {}", h.num_hotspots);
             println!("  PoN Sites:       {}", h.num_pon_sites);
             println!("  Fingerprint SNPs:{}", h.num_fp_snps);
             println!("  Cell Lines:      {}", h.num_cell_lines);
             println!("  Masked Regions:  {}", h.num_masked_regions);
-            println!("  Microbial Taxa:  {} ({} k-mers, k={}, stride=1/{})", h.num_microbial_taxa, h.num_microbial_kmers, h.microbial_k, 1u32 << h.microbial_stride_shift);
+            println!("  Splice Flanks:   {}", ann.splice_flanks().len());
+            println!(
+                "  Microbial Taxa:  {} ({} k-mers, k={}, stride=1/{})",
+                h.num_microbial_taxa,
+                h.num_microbial_kmers,
+                h.microbial_k,
+                1u32 << h.microbial_stride_shift
+            );
             if let Some(xp) = sidx {
                 let idx = MmapIndex::open(&xp)?;
                 let b = bind_sann_to_sidx(&ann, &idx);
@@ -446,7 +552,7 @@ fn run() -> Result<()> {
                     b.ref_checked,
                     b.ref_mismatches
                 );
-                verify_sann_binding(&db, &ann, &b, false)?;
+                verify_db_binding(&db, &ann, &b, false)?;
             }
         }
 
@@ -472,7 +578,8 @@ fn run() -> Result<()> {
             min_alt,
             min_vaf,
             max_arena_mb,
-            force_sann,
+            force_db,
+            no_qc,
             chunk_size,
         } => {
             let t0 = Instant::now();
@@ -481,7 +588,7 @@ fn run() -> Result<()> {
                 .ok_or_else(|| SpurfowlError::Config(format!("invalid --mode: {mode}")))?;
             if calling_mode == CallingMode::PairedSomatic {
                 return Err(SpurfowlError::Config(
-                    "--mode paired is only valid for `spurfowl somatic` (use `germline` or `somatic` in `profile`)".into(),
+                    "--mode paired is only valid for `spurfowl compare` (use `germline` or `somatic` in `profile`)".into(),
                 ));
             }
             let umi = UmiMode::parse(&umi_mode)
@@ -500,7 +607,7 @@ fn run() -> Result<()> {
             let binding = match (db.as_ref(), ann.as_ref()) {
                 (Some(p), Some(a)) => {
                     let b = bind_sann_to_sidx(a, &idx);
-                    verify_sann_binding(p, a, &b, force_sann)?;
+                    verify_db_binding(p, a, &b, force_db)?;
                     Some(b)
                 }
                 _ => None,
@@ -520,6 +627,7 @@ fn run() -> Result<()> {
             let eff_min_dp = vcfg.min_dp;
             let eff_min_alt = vcfg.min_alt;
             let pileup_mapq = min_mapq.map(|m| m.min(10)).unwrap_or(10);
+            let use_builtin_qc = ann.is_none() && !no_qc;
             let mut pcfg = ProfileConfig {
                 r1,
                 r2,
@@ -531,6 +639,7 @@ fn run() -> Result<()> {
                 min_mapq: pileup_mapq,
                 keep_singletons: keep_singletons || eff_min_alt <= 1,
                 max_arena_bytes: max_arena_mb.max(1).saturating_mul(1024 * 1024),
+                enable_builtin_qc: use_builtin_qc,
                 ..ProfileConfig::default()
             };
             if let Some(cs) = chunk_size {
@@ -567,7 +676,7 @@ fn run() -> Result<()> {
                 TmbReport::germline_not_applicable(&idx, &profile, eff_min_dp.max(10))
             } else if !has_gnomad_filter {
                 eprintln!(
-                    "[spurfowl profile] NOTE: tumor-only TMB omitted (NA) without -d .sann gnomAD germline filtering."
+                    "[spurfowl profile] NOTE: tumor-only TMB omitted (NA) without -d .gann gnomAD germline filtering."
                 );
                 TmbReport::germline_not_applicable(&idx, &profile, eff_min_dp.max(10))
             } else {
@@ -592,14 +701,33 @@ fn run() -> Result<()> {
 
             write_variants_tsv_gz(&append_suffix(&out, ".variants.tsv.gz"), &variants)?;
             write_variants_vcf_gz(&append_suffix(&out, ".variants.vcf.gz"), &idx, &sname, &variants)?;
+            write_profile_fp_sites_tsv_gz(
+                &append_suffix(&out, ".fp_sites.tsv.gz"),
+                &idx,
+                &profile,
+                ann.as_ref(),
+                binding.as_ref(),
+                5,
+            )?;
             write_cnv_targets_tsv_gz(&append_suffix(&out, ".cnv.tsv.gz"), &idx, &cnv)?;
             write_cnv_segments_tsv(&append_suffix(&out, ".cnv.segments.tsv"), &cnv)?;
             write_cnv_focal_tsv(&append_suffix(&out, ".cnv.focal.tsv"), &cnv)?;
             write_msi_tsv(&append_suffix(&out, ".msi.tsv"), &msi)?;
             write_tmb_tsv(&append_suffix(&out, ".tmb.tsv"), &tmb)?;
 
-            let mut fp_status = "No_DB";
+            let mut contam_alpha = contam.estimated_alpha;
+            let mut contam_status = contam.status;
+            let mut fp_status = if no_qc && ann.is_none() {
+                "Skipped"
+            } else {
+                "No_DB"
+            };
             let mut fp_top = ".".to_owned();
+            let mut mycoplasma_status = if no_qc && ann.is_none() {
+                "Skipped"
+            } else {
+                "NA"
+            };
             if let (Some(a), Some(b)) = (ann.as_ref(), binding.as_ref()) {
                 if !a.cell_lines().is_empty() {
                     let fp = fingerprint_dna_sample(&profile, a, b, 10);
@@ -623,23 +751,45 @@ fn run() -> Result<()> {
                         &profile.microbial_accum,
                         profile.qc.total_fragments,
                     );
+                    mycoplasma_status = mrep.mycoplasma_status;
                     write_microbial_tsv(&append_suffix(&out, ".microbial.tsv"), &mrep)?;
                 }
-            } else if profile.microbial_accum.vector_reads.iter().any(|&c| c >= 2) {
-                let mrep = summarize_microbial(
-                    None,
+            } else if use_builtin_qc {
+                let fp = fingerprint_dna_sample_builtin(&profile, 10);
+                fp_status = fp.status.as_str();
+                if let Some(ref mix) = fp.mixture_call {
+                    fp_top = format!(
+                        "{}({:.0}%)+{}({:.0}%)",
+                        mix.primary_name,
+                        (1.0 - mix.contaminant_fraction) * 100.0,
+                        mix.contaminant_name,
+                        mix.contaminant_fraction * 100.0
+                    );
+                } else if let Some(m) = fp.top_matches.first() {
+                    fp_top = format!("{}({})", m.name, m.model_id);
+                }
+                if contam_status == "Insufficient_SNPs" && fp.raw.ref_free_contam.hom_sites_tested >= 5 {
+                    contam_alpha = fp.raw.ref_free_contam.estimated_alpha;
+                    contam_status = fp.raw.ref_free_contam.status;
+                }
+                write_fingerprint_tsv(&append_suffix(&out, ".fingerprint.tsv"), &sname, &fp)?;
+
+                let mrep = summarize_microbial_builtin(
                     &profile.microbial_accum,
                     profile.qc.total_fragments,
                 );
+                mycoplasma_status = mrep.mycoplasma_status;
                 write_microbial_tsv(&append_suffix(&out, ".microbial.tsv"), &mrep)?;
+            } else {
+                contam_status = "Skipped";
             }
 
-            // Write unified single-sample QC summary
+            // Write unified single-sample QC summary (exact 10 canonical leading columns + WES columns)
             let qc_path = append_suffix(&out, ".qc.tsv");
             let mut qf = BufWriter::new(File::create(&qc_path)?);
             writeln!(
                 qf,
-                "Sample\tMode\tTotal_Fragments\tMapped_Pct\tOn_Target_Pct\tOff_Target_Decoy_Pct\tDuplicate_Pct\tAdapter_Trimmed_Pct\tPolyG_Trimmed_Pct\tMean_Depth\tMedian_Depth\tPct_10x\tPct_20x\tPct_50x\tPct_100x\tFold80\tInsert_Mean\tInsert_Median\tAT_Dropout\tGC_Dropout\tTi_Tv\tPASS_Variants\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb\tCallable_Mb\tMSI_Score_Pct\tMSI_Status\tEst_Purity\tEst_Ploidy\tContam_Alpha\tContam_Status\tInferred_Sex\tChrX_Ratio\tChrY_Ratio\tFP_Status\tFP_TopMatch\tArena_Evicted_Tiles\tArena_Dropped_Reads"
+                "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\tMode\tOn_Target_Pct\tOff_Target_Decoy_Pct\tAdapter_Trimmed_Pct\tPolyG_Trimmed_Pct\tMean_Depth\tMedian_Depth\tPct_10x\tPct_20x\tPct_50x\tPct_100x\tFold80\tInsert_Mean\tInsert_Median\tAT_Dropout\tGC_Dropout\tTi_Tv\tPASS_Variants\tTMB_All_Per_Mb\tTMB_Nonsyn_Per_Mb\tCallable_Mb\tMSI_Score_Pct\tMSI_Status\tEst_Purity\tEst_Ploidy\tChrX_Ratio\tChrY_Ratio\tArena_Evicted_Tiles\tArena_Dropped_Reads"
             )?;
             let n_pass = variants.iter().filter(|v| v.is_pass()).count();
             let tmb_all_s = if tmb.applicable {
@@ -654,14 +804,20 @@ fn run() -> Result<()> {
             };
             writeln!(
                 qf,
-                "{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{:.4}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.4}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{:.4}\t{:.2}\t{}\t{:.2}\t{:.2}\t{:.3}\t{:.3}\t{}\t{}",
                 sname,
-                calling_mode.as_str(),
                 cap_qc.total_fragments,
                 cap_qc.mapped_pct,
+                cap_qc.duplicate_pct,
+                sex.inferred_sex,
+                contam_alpha,
+                contam_status,
+                fp_status,
+                fp_top,
+                mycoplasma_status,
+                calling_mode.as_str(),
                 cap_qc.on_target_pct,
                 cap_qc.off_target_decoy_pct,
-                cap_qc.duplicate_pct,
                 cap_qc.adapter_trimmed_pct,
                 cap_qc.polyg_trimmed_pct,
                 cap_qc.mean_target_depth,
@@ -684,13 +840,8 @@ fn run() -> Result<()> {
                 msi.status,
                 cnv.estimated_purity,
                 cnv.estimated_ploidy,
-                contam.estimated_alpha,
-                contam.status,
-                sex.inferred_sex,
                 sex.chrx_auto_ratio,
                 sex.chry_auto_ratio,
-                fp_status,
-                fp_top,
                 profile.qc.arena_evicted_tiles,
                 profile.qc.arena_dropped_reads
             )?;
@@ -713,7 +864,7 @@ fn run() -> Result<()> {
             );
         }
 
-        Commands::Somatic {
+        Commands::Compare {
             index,
             db,
             gtf,
@@ -737,7 +888,8 @@ fn run() -> Result<()> {
             min_alt,
             min_vaf,
             max_arena_mb,
-            force_sann,
+            force_db,
+            no_qc,
             chunk_size,
         } => {
             let t0 = Instant::now();
@@ -755,13 +907,14 @@ fn run() -> Result<()> {
             let binding = match (db.as_ref(), ann.as_ref()) {
                 (Some(p), Some(a)) => {
                     let b = bind_sann_to_sidx(a, &idx);
-                    verify_sann_binding(p, a, &b, force_sann)?;
+                    verify_db_binding(p, a, &b, force_db)?;
                     Some(b)
                 }
                 _ => None,
             };
             let max_arena_bytes = max_arena_mb.max(1).saturating_mul(1024 * 1024);
 
+            let use_builtin_qc = ann.is_none() && !no_qc;
             let mut tumor_prof = if let Some(ref tp) = tumor_profile {
                 let (p, meta) = read_sprof_with_meta(tp, &idx)?;
                 check_sprof_sann_compat("tumor", tp, meta, ann.as_ref());
@@ -779,6 +932,7 @@ fn run() -> Result<()> {
                     keep_singletons: min_alt <= 1,
                     collect_active_haplotypes: true,
                     max_arena_bytes,
+                    enable_builtin_qc: use_builtin_qc,
                     ..ProfileConfig::default()
                 };
                 if let Some(cs) = chunk_size {
@@ -867,11 +1021,11 @@ fn run() -> Result<()> {
                 let (p, meta) = read_sprof_with_meta(np, &idx)?;
                 check_sprof_sann_compat("normal", np, meta, ann.as_ref());
                 eprintln!(
-                    "[spurfowl somatic] NOTE: --normal-profile skips matched-normal Pair-HMM tumor-haplotype re-scoring (raw normal FASTQs required for full somatic indel probe verification)."
+                    "[spurfowl compare] NOTE: --normal-profile skips matched-normal Pair-HMM tumor-haplotype re-scoring (raw normal FASTQs required for full somatic indel probe verification)."
                 );
                 if !meta.kept_singletons() {
                     eprintln!(
-                        "[spurfowl somatic] WARNING: normal checkpoint {} was built without --keep-singletons; 1-read normal ALT artifacts cannot be vetted. Re-run `spurfowl profile --keep-singletons --emit-profile ...` for SNV parity.",
+                        "[spurfowl compare] WARNING: normal checkpoint {} was built without --keep-singletons; 1-read normal ALT artifacts cannot be vetted. Re-run `spurfowl profile --keep-singletons --emit-profile ...` for SNV parity.",
                         np.display()
                     );
                 }
@@ -889,6 +1043,7 @@ fn run() -> Result<()> {
                     retain_singleton_keys: Some(retain_keys),
                     forced_haplotypes,
                     max_arena_bytes,
+                    enable_builtin_qc: use_builtin_qc,
                     ..ProfileConfig::default()
                 };
                 if let Some(cs) = chunk_size {
@@ -986,7 +1141,7 @@ fn run() -> Result<()> {
             qf.flush()?;
 
             eprintln!(
-                "[spurfowl somatic] {} vs {} in {:.2}s | swap_qc={} somatic_PASS={} TMB={:.2}/Mb MSI={} purity={:.2} ploidy={:.2}",
+                "[spurfowl compare] {} vs {} in {:.2}s | swap_qc={} somatic_PASS={} TMB={:.2}/Mb MSI={} purity={:.2} ploidy={:.2}",
                 tumor_name,
                 normal_name,
                 t0.elapsed().as_secs_f64(),
@@ -1000,24 +1155,65 @@ fn run() -> Result<()> {
         }
 
         Commands::CohortQc {
+            inputs,
+            positional_inputs,
+            out,
+            kinship_min_dp,
+            min_shared_sites,
             index,
             db,
             gtf,
             samples,
-            out,
             mode,
             no_dedup,
             no_adapter_trim,
             max_arena_mb,
-            force_sann,
+            force_db,
         } => {
             let t0 = Instant::now();
-            std::fs::create_dir_all(&out)?;
+            let mut merge_inputs: Vec<PathBuf> = inputs;
+            merge_inputs.extend(positional_inputs);
+
+            if !merge_inputs.is_empty() || (index.is_none() && samples.is_some()) {
+                if let Some(sp) = samples {
+                    merge_inputs.push(sp);
+                }
+                let stats = run_cross_assay_cohort_qc(
+                    &merge_inputs,
+                    &out,
+                    kinship_min_dp,
+                    min_shared_sites,
+                )?;
+                eprintln!(
+                    "[spurfowl cohort-qc] Merged {} samples ({} with fp_sites, {} pairs, {} same-donor, {} flagged swaps) in {:.2}s -> {}.cohort_{{qc,kinship,swaps}}.tsv",
+                    stats.num_samples,
+                    stats.num_fp_samples,
+                    stats.num_pairs_tested,
+                    stats.num_same_donor_pairs,
+                    stats.num_flagged_swaps,
+                    t0.elapsed().as_secs_f64(),
+                    out.display()
+                );
+                return Ok(());
+            }
+
+            let index = index.ok_or_else(|| {
+                SpurfowlError::Config(
+                    "cohort-qc requires either `-i <inputs...>` (cross-assay .fp_sites.tsv.gz / .qc.tsv merge) or `-x <index.sidx> -s <samples.tsv>` (WES batch mode)".into(),
+                )
+            })?;
+            let samples = samples.ok_or_else(|| {
+                SpurfowlError::Config(
+                    "cohort-qc with `-x <index.sidx>` also requires `-s <samples.tsv>`".into(),
+                )
+            })?;
+
+            ensure_parent_dir(&out)?;
             let calling_mode = CallingMode::parse(&mode)
                 .ok_or_else(|| SpurfowlError::Config(format!("invalid --mode: {mode}")))?;
             if calling_mode == CallingMode::PairedSomatic {
                 return Err(SpurfowlError::Config(
-                    "--mode paired is only valid for `spurfowl somatic` (use `germline` or `somatic` in `cohort-qc`)".into(),
+                    "--mode paired is only valid for `spurfowl compare` (use `germline` or `somatic` in `cohort-qc`)".into(),
                 ));
             }
             let idx = MmapIndex::open(&index)?;
@@ -1028,7 +1224,7 @@ fn run() -> Result<()> {
             let binding = match (db.as_ref(), ann.as_ref()) {
                 (Some(p), Some(a)) => {
                     let b = bind_sann_to_sidx(a, &idx);
-                    verify_sann_binding(p, a, &b, force_sann)?;
+                    verify_db_binding(p, a, &b, force_db)?;
                     Some(b)
                 }
                 _ => None,
@@ -1040,16 +1236,14 @@ fn run() -> Result<()> {
             let orf: Option<OrfAnnotator> = None;
 
             let manifest = parse_cohort_manifest(&samples)?;
-            let mut summary_w = BufWriter::new(File::create(out.join("cohort_summary.tsv"))?);
+            let mut summary_w = BufWriter::new(File::create(append_suffix(&out, ".cohort_qc.tsv"))?);
             writeln!(
                 summary_w,
-                "Sample\tTotal_Fragments\tMapped_Pct\tOn_Target_Pct\tDuplicate_Pct\tMean_Depth\tPct_20x\tPASS_Variants\tContam_Alpha\tInferred_Sex\tMSI_Status"
+                "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\tOn_Target_Pct\tMean_Depth\tPct_20x\tPASS_Variants\tMSI_Status"
             )?;
 
             let mut gt_vecs: Vec<SampleGenotypeVector> = Vec::with_capacity(manifest.len());
             let mut pon_cols: Vec<(String, Vec<f64>)> = Vec::with_capacity(manifest.len());
-            // Build deterministic kinship site keys directly from `.sann` when available so an
-            // unannotated Sample 0 `.sprof` never zeroes out cohort kinship!
             let mut site_keys_opt: Option<Vec<u64>> = if let (Some(a), Some(b)) = (ann.as_ref(), binding.as_ref()) {
                 let mut ks: Vec<u64> = Vec::new();
                 for s in a.gnomad_snps() {
@@ -1101,19 +1295,40 @@ fn run() -> Result<()> {
                 let msi = compute_msi(&idx, &prof.msi_counts, None, 15);
                 let n_pass = vars.iter().filter(|v| v.is_pass()).count();
 
+                let mut fp_status = "No_DB";
+                let mut fp_top = ".".to_owned();
+                let mut mycoplasma_status = "NA";
+                if let (Some(a), Some(b)) = (ann.as_ref(), binding.as_ref()) {
+                    if !a.cell_lines().is_empty() {
+                        let fp = fingerprint_dna_sample(&prof, a, b, 10);
+                        fp_status = fp.status.as_str();
+                        if let Some(m) = fp.top_matches.first() {
+                            fp_top = format!("{}({})", m.name, m.model_id);
+                        }
+                    }
+                    if !a.microbial_taxa().is_empty() {
+                        let mrep = summarize_microbial(Some(a), &prof.microbial_accum, prof.qc.total_fragments);
+                        mycoplasma_status = mrep.mycoplasma_status;
+                    }
+                }
+
                 writeln!(
                     summary_w,
-                    "{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{}",
+                    "{}\t{}\t{:.2}\t{:.2}\t{}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}",
                     sname,
                     qc.total_fragments,
                     qc.mapped_pct,
-                    qc.on_target_pct,
                     qc.duplicate_pct,
+                    sex.inferred_sex,
+                    contam.estimated_alpha,
+                    contam.status,
+                    fp_status,
+                    fp_top,
+                    mycoplasma_status,
+                    qc.on_target_pct,
                     qc.mean_target_depth,
                     qc.pct_20x,
                     n_pass,
-                    contam.estimated_alpha,
-                    sex.inferred_sex,
                     msi.status
                 )?;
 
@@ -1123,7 +1338,7 @@ fn run() -> Result<()> {
                     site_keys_opt = Some(ks);
                 }
                 let keys = site_keys_opt.as_deref().unwrap_or(&[]);
-                gt_vecs.push(extract_genotype_vector(&sname, &prof, keys, 10));
+                gt_vecs.push(extract_genotype_vector(&sname, &prof, keys, kinship_min_dp.max(5)));
                 pon_cols.push((sname.clone(), gc_and_length_normalized_log2_depth(&idx, &prof)));
                 // Per-sample ProfileResult drops here -> flat RSS across 100+ sample cohorts!
             }
@@ -1136,11 +1351,12 @@ fn run() -> Result<()> {
                     kinship_rows.push(compare_genotype_vectors(&gt_vecs[i], &gt_vecs[j]));
                 }
             }
-            write_kinship_tsv(&out.join("cohort_pairwise_kinship.tsv"), &kinship_rows)?;
+            write_kinship_tsv(&append_suffix(&out, ".cohort_kinship.tsv"), &kinship_rows)?;
+            write_swaps_tsv(&append_suffix(&out, ".cohort_swaps.tsv"), &kinship_rows)?;
 
             // Reusable Panel-of-Normals target depth matrix for PCA-denoised CNV (`--cnv-pon`)
             if !pon_cols.is_empty() {
-                let mut pw = BufWriter::new(File::create(out.join("cohort_cnv_pon.tsv"))?);
+                let mut pw = BufWriter::new(File::create(append_suffix(&out, ".cohort_cnv_pon.tsv"))?);
                 write!(pw, "Target_ID\tChrom\tStart\tEnd")?;
                 for (sname, _) in &pon_cols {
                     write!(pw, "\t{sname}")?;
@@ -1164,7 +1380,7 @@ fn run() -> Result<()> {
             }
 
             eprintln!(
-                "[spurfowl cohort-qc] Profiled {} samples in {:.2}s -> {}",
+                "[spurfowl cohort-qc] Profiled {} samples in {:.2}s -> {}.cohort_{{qc,kinship,swaps,cnv_pon}}.tsv",
                 gt_vecs.len(),
                 t0.elapsed().as_secs_f64(),
                 out.display()
@@ -1184,23 +1400,25 @@ fn validate_vaf(min_vaf: f64) -> Result<()> {
     Ok(())
 }
 
-fn verify_sann_binding(
+fn verify_db_binding(
     db_path: &Path,
     ann: &MmapAnn,
     binding: &SannBinding,
-    force_sann: bool,
+    force_db: bool,
 ) -> Result<()> {
     let any_bound = binding.sidx_to_ann.iter().any(Option::is_some);
     if !ann.chrom_names().is_empty() && !any_bound {
-        if force_sann {
+        if force_db {
             eprintln!(
-                "[spurfowl] WARNING: --force-sann set; 0 chromosomes bound between {} and .sidx",
-                db_path.display()
+                "[spurfowl] WARNING: --force-db set; 0 chromosomes bound between {} ({}) and .sidx",
+                db_path.display(),
+                ann.format().as_str()
             );
             return Ok(());
         }
         return Err(SpurfowlError::Mismatch(format!(
-            ".sann database {} shares 0 chromosomes with .sidx (genome build mismatch?); pass --force-sann to override",
+            "{} database {} shares 0 chromosomes with .sidx (genome build mismatch?); pass --force-db to override",
+            ann.format().as_str(),
             db_path.display()
         )));
     }
@@ -1210,10 +1428,11 @@ fn verify_sann_binding(
             && binding.ref_mismatches.saturating_mul(10) > binding.ref_checked);
     if failed_ref_check {
         let pct = 100.0 * binding.ref_mismatches as f64 / binding.ref_checked as f64;
-        if force_sann {
+        if force_db {
             eprintln!(
-                "[spurfowl] WARNING: --force-sann set; {} has {}/{} ({:.2}%) REF mismatches against .sidx",
+                "[spurfowl] WARNING: --force-db set; {} ({}) has {}/{} ({:.2}%) REF mismatches against .sidx",
                 db_path.display(),
+                ann.format().as_str(),
                 binding.ref_mismatches,
                 binding.ref_checked,
                 pct
@@ -1221,7 +1440,8 @@ fn verify_sann_binding(
             return Ok(());
         }
         return Err(SpurfowlError::Mismatch(format!(
-            ".sann database {} failed REF compatibility check against .sidx ({}/{} = {:.2}% mismatches; GRCh37 vs GRCh38 mismatch?); pass --force-sann to override",
+            "{} database {} failed REF compatibility check against .sidx ({}/{} = {:.2}% mismatches; GRCh37 vs GRCh38 mismatch?); pass --force-db to override",
+            ann.format().as_str(),
             db_path.display(),
             binding.ref_mismatches,
             binding.ref_checked,

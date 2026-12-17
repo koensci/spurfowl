@@ -4,7 +4,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome sequencing (WES) and targeted DNA panel FASTQs.**
 
-**`spurfowl`** is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/koensci/loris) (RNA-seq genomic profiling), and [**`drongo`**](https://github.com/koensci/drongo) (chromatin & 3D-genome profiling), powered by shared `genomics-rs` (`0.1.1`) crates. It enforces `#![forbid(unsafe_code)]` across the entire workspace (zero direct `memmap2`, `statrs`-free), emits tabix-ready SAMv1 BGZF `.vcf.gz`/`.variants.tsv.gz` outputs, guarantees strict bitwise determinism (`-t 1 == -t 4 == -t 8 == -t 12`), and runs in `~1.1–1.8 GiB` peak memory footprint on 35–85× human WES (`2.85 GiB` on 175× paired WES).
+**`spurfowl`** (`v0.3.1`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/koensci/loris) (RNA-seq genomic profiling), and [**`drongo`**](https://github.com/koensci/drongo) (chromatin & 3D-genome profiling), powered by shared `genomics-rs` (`0.1.2`) crates and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]` across the entire workspace (zero direct `memmap2`, `statrs`-free), runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector QC by default (opt out via `--no-qc`), emits tabix-ready SAMv1 BGZF `.vcf.gz`/`.variants.tsv.gz`/`.fp_sites.tsv.gz` outputs, guarantees strict bitwise determinism (`-t 1 == -t 4 == -t 8 == -t 12`), and runs in `~1.1–1.8 GiB` peak memory footprint on 35–85× human WES (`2.85 GiB` on 175× paired WES).
 
 <br clear="right" />
 
@@ -47,53 +47,57 @@ cargo build --release
    - Explicit models for FFPE (`C>T`/`G>A`) & 8-oxoG (`G>T`/`C>A`) `F1R2`/`F2R1` orientation bias and Fisher strand bias against per-target 50-bp local REF tile baselines, overdispersion-dampened diploid `GT`/`GQ`/`PL`, calibrated somatic `TLOD`/`NLOD`, left-aligned 1-read matched-normal indel/ITD veto, and zero-FASTA GENCODE `MANE_Select`-prioritized ORF / 3'-shifted `c.` & `p.` HGVS / canonical splice-site / 50-nt EJC NMD annotation.
 6. **Single-Pass Biomarker, CNV & QC Suite + `.sprof` v2 Checkpoints**
    - **Allele-Specific CNV, cnLOH, Purity & Ploidy:** GC + target-length + outlier-clipped PoN PCA denoising, iterative purity-aware 7-state Beta-Binomial Viterbi HMM, matched-normal confirmed het-SNP injection, sex-chromosome/chrM handling, and purity/ploidy-aware focal gene-level amplification/HomDel detection.
-   - **TMB** (somatic modes only; exact unpadded core callable-base denominator; `NA` in germline mode), **MSI** (motif/tract-length stutter baseline + exact `chi2_sf` / paired TV-distance), **Cross-Sample Contamination** (truncation-conditioned VerifyBamID 3-component mixture MLE), **DNA Sex QC** (GRCh38 `chrX`/`chrY` non-PAR), **DepMap/CCLE Cell-Line Authentication & 2-Line Mixture Deconvolution** (log-space Beta-Binomial + HWE-null & discordant-hom gating, supporting both `.sann` v1 and Loris `.lann` v1 companion DBs), **Cohort Sample-Swap Kinship**, and **Distinct-kmer Unmapped Microbial/Viral/Mouse-PDX + 17 Built-in PerturbAtlas Engineering/Selection Vector Cassette Screening**.
-   - **`.sprof` v2 Checkpoints:** Compact gzipped + CRC32-verified sample profiles with `.sidx`/`.sann`/singleton provenance for reuse in `spurfowl somatic` and `spurfowl cohort-qc`.
+   - **TMB** (somatic modes only; exact unpadded core callable-base denominator; `NA` in germline mode), **MSI** (motif/tract-length stutter baseline + exact `chi2_sf` / paired TV-distance), **Cross-Sample Contamination** (truncation-conditioned VerifyBamID 3-component mixture MLE), **DNA Sex QC** (GRCh38 `chrX`/`chrY` non-PAR), **Zero-Setup Built-In Forensic QC (Enabled by Default)** — lazy-loaded embedded GRCh38 DepMap/CCLE cell-line authentication (`180` FP SNPs × `1,042` cell lines) + 2-line mixture deconvolution + 8 lab *Mycoplasma*/*Acholeplasma* species + 6 oncogenic/lab viruses + 17 PerturbAtlas engineering/selection vector cassettes with zero `-d` DB required (pass `-d <db.gann>` for full gnomAD/ClinVar/PoN/PDX-mouse annotation, or `--no-qc` to disable), and **3-Way Cross-Assay Cohort Sample-Swap Kinship** across `loris`, `spurfowl`, and `drongo` `.fp_sites.tsv.gz` / `.qc.tsv` outputs.
+   - **`.sprof` v2 Checkpoints:** Compact gzipped + CRC32-verified sample profiles with `.sidx`/`.gann`/singleton provenance for reuse in `spurfowl compare` and `spurfowl cohort-qc`.
 
 ---
 
 ## CLI Surface
 
 ```bash
-# 1. Build zero-copy .sidx v3 index (capture BED or GENCODE GTF + competitive decoys)
+# 1. Build and inspect zero-copy .sidx v3 index (capture BED or GENCODE GTF + competitive decoys)
 spurfowl index --fasta GRCh38.fa --bed capture_targets.bed --pad 200 -o wes.sidx
+spurfowl inspect-index -x wes.sidx --verify-crc
 
-# 2. Build zero-copy .sann v1 companion annotation, PoN, fingerprint, and microbial DB
+# 2. Build zero-copy canonical .gann v1 companion annotation, PoN, fingerprint, and microbial DB
 spurfowl build-db -x wes.sidx --fasta GRCh38.fa \
   --gnomad gnomad.vcf.gz --clinvar clinvar.vcf.gz --hotspots hotspots.tsv \
   --pon pon.vcf.gz --fp-snps fp_snps.tsv --cell-lines-meta Model.csv \
-  --cell-lines-gt depmap_gt.tsv --microbial-manifest microbial.tsv -o wes.sann
+  --cell-lines-gt depmap_gt.tsv --microbial-manifest microbial.tsv -o wes.gann
 
-# 3. Inspect and verify .sann v1 REF compatibility against .sidx
-spurfowl inspect-db -d wes.sann -x wes.sidx
+# 3. Inspect and verify .gann v1 (or legacy .lann/.sann) REF compatibility against .sidx
+spurfowl inspect-db -d wes.gann -x wes.sidx --verify-crc
 
 # 4. Single-sample profiling (germline or tumor-only somatic) + optional .sprof checkpoint
-spurfowl profile -t 8 -x wes.sidx -d wes.sann --gtf gencode.v50.basic.annotation.gtf \
+spurfowl profile -t 8 -x wes.sidx -d wes.gann --gtf gencode.v50.basic.annotation.gtf \
   --mode germline -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz \
   --keep-singletons --emit-profile sample.sprof -o results/SAMPLE
 
 # Direct zero-temp-disk streaming from sracha or samtools fastq via stdin:
 sracha fastq -t 8 SRR_ACCESSION -Z | \
-  spurfowl profile -t 8 -x wes.sidx -d wes.sann -1 - --interleaved -o results/SRR_ACCESSION
+  spurfowl profile -t 8 -x wes.sidx -d wes.gann -1 - --interleaved -o results/SRR_ACCESSION
 
 # 5. Paired Tumor-Normal somatic profiling (from raw FASTQs OR .sprof checkpoints)
-spurfowl somatic -t 8 -x wes.sidx -d wes.sann --gtf gencode.v50.basic.annotation.gtf \
+spurfowl compare -t 8 -x wes.sidx -d wes.gann --gtf gencode.v50.basic.annotation.gtf \
   --tumor-r1 T_R1.fq.gz --tumor-r2 T_R2.fq.gz \
   --normal-r1 N_R1.fq.gz --normal-r2 N_R2.fq.gz -o results/PAIR
 
-# Instant re-analysis from .sprof checkpoints (alias: `spurfowl compare`):
-spurfowl compare -t 8 -x wes.sidx -d wes.sann --gtf gencode.v50.basic.annotation.gtf \
+# Instant re-analysis from .sprof checkpoints:
+spurfowl compare -t 8 -x wes.sidx -d wes.gann --gtf gencode.v50.basic.annotation.gtf \
   --tumor-profile tumor.sprof --normal-profile normal.sprof -o results/PAIR
 
-# 6. Multi-sample cohort QC, pairwise sample-swap kinship, and CNV PoN builder
-spurfowl cohort-qc -t 8 -x wes.sidx -d wes.sann -s cohort_manifest.tsv -o results/cohort
+# 6. Unified 3-way cross-assay cohort QC & pairwise sample-swap kinship (loris + spurfowl + drongo)
+spurfowl cohort-qc -i results/loris_dir results/spurfowl_dir results/drongo_dir -o results/cohort
+
+# Or on-the-fly WES batch profiling + CNV PoN builder:
+spurfowl cohort-qc -t 8 -x wes.sidx -d wes.gann -s cohort_manifest.tsv -o results/cohort
 ```
 
 ### Output Files
 
-- `spurfowl profile`: `.variants.vcf.gz`, `.variants.tsv.gz`, `.cnv.tsv.gz`, `.cnv.segments.tsv`, `.cnv.focal.tsv`, `.msi.tsv`, `.tmb.tsv`, `.qc.tsv`, plus `.fingerprint.tsv` & `.microbial.tsv` (when `.sann` tracks are present) and optional `--emit-profile <path.sprof>`.
-- `spurfowl somatic` / `spurfowl compare`: `.somatic.vcf.gz`, `.somatic.variants.tsv.gz`, `.somatic.cnv.tsv.gz`, `.somatic.cnv.segments.tsv`, `.somatic.cnv.focal.tsv`, `.somatic.loh.tsv`, `.somatic.msi.tsv`, `.somatic.tmb.tsv`, `.somatic.qc.tsv`.
-- `spurfowl cohort-qc`: `cohort_summary.tsv`, `cohort_pairwise_kinship.tsv`, `cohort_cnv_pon.tsv`.
+- `spurfowl profile`: `.variants.vcf.gz` (SAMv1 BGZF), `.variants.tsv.gz` (SAMv1 BGZF), `.fp_sites.tsv.gz` (SAMv1 BGZF, bare-chrom cross-assay kinship table), `.fingerprint.tsv` & `.microbial.tsv` (emitted by default via the embedded DepMap + *Mycoplasma*/viral/vector QC panel or `-d <.gann>`; opt out via `--no-qc`), `.cnv.tsv.gz`, `.cnv.segments.tsv`, `.cnv.focal.tsv`, `.msi.tsv`, `.tmb.tsv`, unified `.qc.tsv` (10 canonical leading columns: `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by WES metrics), and optional `--emit-profile <path.sprof>`.
+- `spurfowl compare`: `.somatic.vcf.gz`, `.somatic.variants.tsv.gz`, `.somatic.cnv.tsv.gz`, `.somatic.cnv.segments.tsv`, `.somatic.cnv.focal.tsv`, `.somatic.loh.tsv`, `.somatic.msi.tsv`, `.somatic.tmb.tsv`, `.somatic.qc.tsv`.
+- `spurfowl cohort-qc`: `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`, plus `<out>.cohort_cnv_pon.tsv` (in `-x` + `-s` batch mode).
 
 ---
 
@@ -179,7 +183,7 @@ spurfowl index -t 8 --fasta GRCh38_no_alt.fa --bed idt_capture_novogene.grch38.b
 spurfowl profile -t 8 -x grch38_idt.sidx --gtf gencode.v50.basic.annotation.gtf --mode germline \
   -1 SRR14724472_1.fastq.gz -2 SRR14724472_2.fastq.gz -o HG002_spurfowl
 
-spurfowl somatic -t 8 -x grch38_gencode_v50.sidx --gtf gencode.v50.basic.annotation.gtf \
+spurfowl compare -t 8 -x grch38_gencode_v50.sidx --gtf gencode.v50.basic.annotation.gtf \
   --tumor-name HCC1395 --tumor-r1 SRR7890876_1.fastq.gz --tumor-r2 SRR7890876_2.fastq.gz \
   --normal-name HCC1395BL --normal-r1 SRR7890880_1.fastq.gz --normal-r2 SRR7890880_2.fastq.gz \
   -o HCC1395_somatic

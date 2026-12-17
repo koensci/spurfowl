@@ -785,6 +785,7 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
             active_haplotypes: Vec::new(),
             indel_hints,
             tracked_sites,
+            builtin_fp_counts: Vec::new(),
             msi_counts,
             microbial_accum,
             qc: StreamQcStats {
@@ -858,6 +859,7 @@ mod tests {
             active_haplotypes: Vec::new(),
             indel_hints: FxHashMap::default(),
             tracked_sites: FxHashMap::default(),
+            builtin_fp_counts: Vec::new(),
             msi_counts: vec![MsiLocusCounts::default(); idx.msi_loci().len()],
             microbial_accum: ma,
             qc: StreamQcStats {

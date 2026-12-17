@@ -29,6 +29,7 @@ use crate::dedup::{
     paired_fragment_key, single_fragment_key, sum_base_qual, StreamingDeduper, UmiMode,
 };
 use crate::error::Result;
+use crate::fingerprint::{builtin_depmap_panel, SiteCounts};
 use crate::index::{MmapIndex, TargetRecord};
 use crate::io::{
     recommended_pool_capacity, FastqReader, PairedFastqReader, PairedQualChunk, QualFastqChunk,
@@ -247,6 +248,9 @@ pub struct ProfileConfig {
     pub forced_haplotypes: Vec<TumorHaplotypeProbe>,
     /// Hard ceiling on total active-region byte-arena RAM (default `MAX_GLOBAL_ARENA_BYTES` = 192 MiB).
     pub max_arena_bytes: usize,
+    /// Enable lazy-loaded built-in DepMap (180 FP SNPs × 1,042 cell lines) + 8 *Mycoplasma* +
+    /// 6 viruses + 17 PerturbAtlas vector cassettes QC when no external `-d` DB is supplied (default `true`).
+    pub enable_builtin_qc: bool,
     pub chunk_size: usize,
     pub chunks_per_wave: usize,
 }
@@ -271,6 +275,7 @@ impl Default for ProfileConfig {
             collect_active_haplotypes: false,
             forced_haplotypes: Vec::new(),
             max_arena_bytes: MAX_GLOBAL_ARENA_BYTES,
+            enable_builtin_qc: true,
             chunk_size: DEFAULT_CHUNK_SIZE,
             chunks_per_wave: recommended_pool_capacity(n_threads),
         }
@@ -321,8 +326,12 @@ pub struct ProfileResult {
     pub active_haplotypes: Vec<TumorHaplotypeProbe>,
     /// Compact genomic indel-hint counts (retains even 1-read normal indels for paired somatic veto).
     pub indel_hints: FxHashMap<NormalIndelHintKey, u32>,
-    /// Exact tracked-site counts for `.sann` `CommonBaf`/population SNPs and `FpSnps`.
+    /// Exact tracked-site counts for `.gann`/`.lann`/`.sann` `CommonBaf`/population SNPs and `FpSnps`.
     pub tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)>,
+    /// Per-site counts for the built-in 180-SNP GRCh38 DepMap panel (populated when no external DB
+    /// is loaded and `ProfileConfig::enable_builtin_qc` is `true`; keeps `tracked_sites` untouched
+    /// so DB-free CNV/variant behavior stays 100% bit-identical).
+    pub builtin_fp_counts: Vec<SiteCounts>,
     /// Per-locus MSI repeat-length histograms (`len == idx.msi_loci().len()`).
     pub msi_counts: Vec<MsiLocusCounts>,
     /// Unmapped microbial/viral/mouse-PDX screening accumulator.
@@ -586,11 +595,77 @@ impl PairedMergeScratch {
     }
 }
 
+struct TrackedSiteLookup {
+    bitmap: Vec<u8>,
+    target_bitmap: Vec<u8>,
+    builtin_fp_map: FxHashMap<u64, (usize, u8, u8)>,
+    any_sites: bool,
+}
+
+impl TrackedSiteLookup {
+    #[inline]
+    fn target_has_any(&self, target_id: u32) -> bool {
+        if !self.any_sites {
+            return false;
+        }
+        let ti = target_id as usize;
+        self.target_bitmap
+            .get(ti >> 3)
+            .is_some_and(|&b| ((b >> (ti & 7)) & 1) != 0)
+    }
+
+    #[inline]
+    fn span_has_any(&self, d_start: usize, d_end: usize) -> bool {
+        self.any_sites && tracked_span_has_any(&self.bitmap, d_start, d_end)
+    }
+
+    #[inline]
+    fn bit_is_set(&self, d_idx: usize) -> bool {
+        ((self.bitmap[d_idx >> 3] >> (d_idx & 7)) & 1) != 0
+    }
+
+    #[inline]
+    fn record_base(
+        &self,
+        result: &mut ProfileResult,
+        chrom_id: u32,
+        gpos: u32,
+        base: u8,
+        is_rc: bool,
+    ) {
+        let gkey = pack_genomic_key(chrom_id, gpos);
+        if let Some((t_ref, t_alt, counts)) = result.tracked_sites.get_mut(&gkey) {
+            if base == *t_ref {
+                counts.ref_cnt += 1;
+            } else if base == *t_alt {
+                counts.alt_cnt += 1;
+            } else if base != b'N' {
+                counts.other_cnt += 1;
+            }
+        } else if let Some(&(fp_idx, t_ref, t_alt)) = self.builtin_fp_map.get(&gkey) {
+            let sc = &mut result.builtin_fp_counts[fp_idx];
+            if base == t_ref {
+                if is_rc {
+                    sc.ref_rev = sc.ref_rev.saturating_add(1);
+                } else {
+                    sc.ref_fwd = sc.ref_fwd.saturating_add(1);
+                }
+            } else if base == t_alt {
+                if is_rc {
+                    sc.alt_rev = sc.alt_rev.saturating_add(1);
+                } else {
+                    sc.alt_fwd = sc.alt_fwd.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
 fn align_paired_wave(
     idx: &MmapIndex,
     active_chunks: &[PairedQualChunk],
     adapter_profile: &AdapterProfile,
-    microbial_screen: &MicrobialScreenIndex<'_>,
+    microbial_screen: Option<&MicrobialScreenIndex<'_>>,
     cfg: &ProfileConfig,
 ) -> (Vec<Vec<AlignedPairRef>>, MicrobialAccum) {
     let mut sub_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(active_chunks.len() * 8);
@@ -604,7 +679,7 @@ fn align_paired_wave(
         }
     }
 
-    let num_taxa = microbial_screen.inner().num_taxa();
+    let num_taxa = microbial_screen.map_or(0, |m| m.num_taxa());
     let sub_results: Vec<(usize, Vec<AlignedPairRef>, Option<MicrobialAccum>)> = sub_tasks
         .into_par_iter()
         .map_init(AlignScratch::new, |scratch, (ci, start, end)| {
@@ -690,9 +765,11 @@ fn align_paired_wave(
                         out.push(AlignedPairRef::OffTargetDecoy { trim_flags });
                     }
                     PairedAlignOutcome::Unmapped => {
-                        let acc = local_microbial
-                            .get_or_insert_with(|| MicrobialAccum::new(num_taxa));
-                        microbial_screen.screen_unmapped_fragment(s1, Some(s2), acc);
+                        if let Some(mscreen) = microbial_screen {
+                            let acc = local_microbial
+                                .get_or_insert_with(|| MicrobialAccum::new(num_taxa));
+                            mscreen.screen_unmapped_fragment(s1, Some(s2), acc);
+                        }
                         out.push(AlignedPairRef::Unmapped { trim_flags });
                     }
                 }
@@ -719,7 +796,7 @@ fn align_paired_wave(
 fn merge_paired_wave(
     idx: &MmapIndex,
     msi_index: &MsiTargetIndex,
-    tracked_bitmap: &[u8],
+    tracked_bitmap: &TrackedSiteLookup,
     active_chunks: &[PairedQualChunk],
     aligned_wave: Vec<Vec<AlignedPairRef>>,
     wave_microbial: MicrobialAccum,
@@ -853,7 +930,8 @@ fn merge_paired_wave(
                             && r1.right_clip < 5
                             && r2.left_clip < 5
                             && r2.right_clip < 5
-                            && result.tracked_sites.is_empty()
+                            && !tracked_bitmap.target_has_any(r1.target_id)
+                            && !tracked_bitmap.target_has_any(r2.target_id)
                             && msi_index.loci_for(r1.target_id).is_empty()
                             && msi_index.loci_for(r2.target_id).is_empty()
                             && !active_collector.may_need_supporting_ref_read(
@@ -1137,38 +1215,74 @@ pub fn run_single_pass_profile(
     let total_padded = idx.header().total_padded_bp as usize;
     let num_targets = idx.targets().len();
     let msi_index = MsiTargetIndex::build(idx);
-    let microbial_screen = MicrobialScreenIndex::build(ann);
+    let microbial_screen = MicrobialScreenIndex::for_run(ann, cfg.enable_builtin_qc);
 
     // Pre-populate tracked sites AND 1-bit tracked_site_bitmap (~12 MB on 100 Mb WES!)
     let mut tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)> = FxHashMap::default();
-    let mut tracked_bitmap = vec![0u8; total_padded.div_ceil(8)];
+    let mut tracked_bitmap_bits = vec![0u8; total_padded.div_ceil(8)];
+    let mut target_bitmap = vec![0u8; num_targets.div_ceil(8)];
+    let mut builtin_fp_map: FxHashMap<u64, (usize, u8, u8)> = FxHashMap::default();
+    let mut builtin_fp_counts: Vec<SiteCounts> = Vec::new();
     if let (Some(a), Some(b)) = (ann, binding) {
         for s in a.gnomad_snps() {
             if !s.is_common_baf() && (s.alleles_flags & GNOMAD_FLAG_COMMON_BAF) == 0 {
                 continue;
             }
-            if let Some(tid) = b.ann_to_sidx.get(s.chrom_id as usize).copied().flatten() {
-                if let Some(d_idx) = idx.depth_index_at(tid, s.pos) {
-                    tracked_bitmap[d_idx >> 3] |= 1u8 << (d_idx & 7);
-                    tracked_sites.insert(
-                        pack_genomic_key(tid, s.pos),
-                        (s.ref_base(), s.alt_base(), TrackedSiteCounts::default()),
-                    );
+            if let Some(cid) = b.ann_to_sidx.get(s.chrom_id as usize).copied().flatten() {
+                if let Some(tid) = idx.find_target_at(cid, s.pos) {
+                    if let Some(d_idx) = idx.depth_index_at(cid, s.pos) {
+                        tracked_bitmap_bits[d_idx >> 3] |= 1u8 << (d_idx & 7);
+                        target_bitmap[tid as usize >> 3] |= 1u8 << (tid & 7);
+                        tracked_sites.insert(
+                            pack_genomic_key(cid, s.pos),
+                            (s.ref_base(), s.alt_base(), TrackedSiteCounts::default()),
+                        );
+                    }
                 }
             }
         }
         for fp in a.fp_snps() {
-            if let Some(tid) = b.ann_to_sidx.get(fp.chrom_id as usize).copied().flatten() {
-                if let Some(d_idx) = idx.depth_index_at(tid, fp.pos) {
-                    tracked_bitmap[d_idx >> 3] |= 1u8 << (d_idx & 7);
-                    tracked_sites.insert(
-                        pack_genomic_key(tid, fp.pos),
-                        (fp.ref_base(), fp.alt_base(), TrackedSiteCounts::default()),
+            if let Some(cid) = b.ann_to_sidx.get(fp.chrom_id as usize).copied().flatten() {
+                if let Some(tid) = idx.find_target_at(cid, fp.pos) {
+                    if let Some(d_idx) = idx.depth_index_at(cid, fp.pos) {
+                        tracked_bitmap_bits[d_idx >> 3] |= 1u8 << (d_idx & 7);
+                        target_bitmap[tid as usize >> 3] |= 1u8 << (tid & 7);
+                        tracked_sites.insert(
+                            pack_genomic_key(cid, fp.pos),
+                            (fp.ref_base(), fp.alt_base(), TrackedSiteCounts::default()),
+                        );
+                    }
+                }
+            }
+        }
+    } else if ann.is_none() && cfg.enable_builtin_qc {
+        // Default zero-setup built-in GRCh38 DepMap FP tracking (180 SNPs; 0 active on non-human/toy chroms).
+        let panel = builtin_depmap_panel();
+        builtin_fp_counts = vec![SiteCounts::default(); panel.num_fp_sites()];
+        for (fi, fp) in panel.fp_snps().iter().enumerate() {
+            let cname = panel.chrom_canonical_name(fp.chrom_id);
+            let Some(cid) = idx.find_chrom_id(cname) else {
+                continue;
+            };
+            if let Some(tid) = idx.find_target_at(cid, fp.pos) {
+                if let Some(d_idx) = idx.depth_index_at(cid, fp.pos) {
+                    tracked_bitmap_bits[d_idx >> 3] |= 1u8 << (d_idx & 7);
+                    target_bitmap[tid as usize >> 3] |= 1u8 << (tid & 7);
+                    builtin_fp_map.insert(
+                        pack_genomic_key(cid, fp.pos),
+                        (fi, fp.ref_base(), fp.alt_base()),
                     );
                 }
             }
         }
     }
+    let any_sites = !tracked_sites.is_empty() || !builtin_fp_map.is_empty();
+    let tracked_bitmap = TrackedSiteLookup {
+        bitmap: tracked_bitmap_bits,
+        target_bitmap,
+        builtin_fp_map,
+        any_sites,
+    };
 
     let mut bg_tile_offsets = Vec::with_capacity(num_targets);
     let mut total_bg_tiles = 0usize;
@@ -1177,6 +1291,7 @@ pub fn run_single_pass_profile(
         total_bg_tiles += (t.seq_len as usize).div_ceil(BG_TILE_BP).max(1);
     }
 
+    let num_microbial_taxa = microbial_screen.as_ref().map_or(0, |m| m.num_taxa());
     let mut result = ProfileResult {
         target_depth: vec![0u16; total_padded],
         depth_overflow: FxHashMap::default(),
@@ -1189,8 +1304,9 @@ pub fn run_single_pass_profile(
         active_haplotypes: Vec::new(),
         indel_hints: FxHashMap::default(),
         tracked_sites,
+        builtin_fp_counts,
         msi_counts: vec![MsiLocusCounts::default(); idx.msi_loci().len()],
-        microbial_accum: MicrobialAccum::new(ann.map(|a| a.microbial_taxa().len()).unwrap_or(0)),
+        microbial_accum: MicrobialAccum::new(num_microbial_taxa),
         qc: StreamQcStats {
             insert_hist: vec![0u64; 1201],
             ..StreamQcStats::default()
@@ -1372,7 +1488,7 @@ pub fn run_single_pass_profile(
                         idx,
                         &chunk_pool[..filled],
                         adapter_profile,
-                        &microbial_screen,
+                        microbial_screen.as_ref(),
                         cfg,
                     );
                     t_align += t1.elapsed();
@@ -1473,7 +1589,7 @@ pub fn run_single_pass_profile(
                         idx,
                         &chunk_pool[..filled],
                         adapter_profile,
-                        &microbial_screen,
+                        microbial_screen.as_ref(),
                         cfg,
                     );
                     t_align += t1.elapsed();
@@ -1553,7 +1669,8 @@ pub fn run_single_pass_profile(
                 }
             });
             let t1 = std::time::Instant::now();
-            let num_taxa_se = microbial_screen.inner().num_taxa();
+            let num_taxa_se = microbial_screen.as_ref().map_or(0, |m| m.num_taxa());
+            let mscreen_se = microbial_screen.as_ref();
             let aligned_wave: Vec<(Vec<AlignedSingleRef>, Option<MicrobialAccum>)> = active_chunks
                 .par_iter()
                 .map_init(AlignScratch::new, |scratch, ch| {
@@ -1595,9 +1712,11 @@ pub fn run_single_pass_profile(
                                 out.push(AlignedSingleRef::OffTargetDecoy { trim_flags });
                             }
                             SingleAlignOutcome::Unmapped => {
-                                let acc = local_microbial
-                                    .get_or_insert_with(|| MicrobialAccum::new(num_taxa_se));
-                                microbial_screen.screen_unmapped_fragment(seq, None, acc);
+                                if let Some(mscreen) = mscreen_se {
+                                    let acc = local_microbial
+                                        .get_or_insert_with(|| MicrobialAccum::new(num_taxa_se));
+                                    mscreen.screen_unmapped_fragment(seq, None, acc);
+                                }
                                 out.push(AlignedSingleRef::Unmapped { trim_flags });
                             }
                         }
@@ -1972,7 +2091,7 @@ fn tracked_span_has_any(tracked_bitmap: &[u8], d_start: usize, d_end: usize) -> 
 fn accumulate_single_into_pileup(
     idx: &MmapIndex,
     msi_index: &MsiTargetIndex,
-    tracked_bitmap: &[u8],
+    tracked_bitmap: &TrackedSiteLookup,
     frag_id: u32,
     aln: &ReadAlignment,
     seq: &[u8],
@@ -2016,8 +2135,7 @@ fn accumulate_single_into_pileup(
     let span_start = aln.local_start.min(target.seq_len);
     let span_end = aln.local_start.saturating_add(aln.ref_len).min(target.seq_len);
     let d_base = target.depth_offset as usize;
-    let has_tracked = !result.tracked_sites.is_empty()
-        && tracked_span_has_any(tracked_bitmap, d_base + span_start as usize, d_base + span_end as usize);
+    let has_tracked = tracked_bitmap.span_has_any(d_base + span_start as usize, d_base + span_end as usize);
 
     // Zero-allocation 0-mismatch / 0-indel fast path (skips SmallVec + reference unpack + alt_store).
     if aln.mismatches == 0 && aln.indels == 0 {
@@ -2041,20 +2159,10 @@ fn accumulate_single_into_pileup(
                 let local_pos = span_start + k as u32;
                 let d_idx = d_base + local_pos as usize;
                 result.inc_depth(d_idx);
-                if ((tracked_bitmap[d_idx >> 3] >> (d_idx & 7)) & 1) != 0 {
+                if tracked_bitmap.bit_is_set(d_idx) {
                     let base = seq[qi];
                     let gpos = aln.genomic_start + k as u32;
-                    if let Some((t_ref, t_alt, counts)) =
-                        result.tracked_sites.get_mut(&pack_genomic_key(aln.chrom_id, gpos))
-                    {
-                        if base == *t_ref {
-                            counts.ref_cnt += 1;
-                        } else if base == *t_alt {
-                            counts.alt_cnt += 1;
-                        } else if base != b'N' {
-                            counts.other_cnt += 1;
-                        }
-                    }
+                    tracked_bitmap.record_base(result, aln.chrom_id, gpos, base, aln.is_rc);
                 }
             }
         }
@@ -2094,18 +2202,8 @@ fn accumulate_single_into_pileup(
         result.inc_depth(d_idx);
 
         // O(1) 1-bit bitmap gate before HashMap lookup!
-        if has_tracked && ((tracked_bitmap[d_idx >> 3] >> (d_idx & 7)) & 1) != 0 {
-            if let Some((t_ref, t_alt, counts)) =
-                result.tracked_sites.get_mut(&pack_genomic_key(aln.chrom_id, gpos))
-            {
-                if base == *t_ref {
-                    counts.ref_cnt += 1;
-                } else if base == *t_alt {
-                    counts.alt_cnt += 1;
-                } else if base != b'N' {
-                    counts.other_cnt += 1;
-                }
-            }
+        if has_tracked && tracked_bitmap.bit_is_set(d_idx) {
+            tracked_bitmap.record_base(result, aln.chrom_id, gpos, base, aln.is_rc);
         }
 
         let ref_b = merge_ref_buf[(local_pos - span_start) as usize];
@@ -2157,7 +2255,7 @@ fn accumulate_single_into_pileup(
 fn accumulate_paired_into_pileup(
     idx: &MmapIndex,
     msi_index: &MsiTargetIndex,
-    tracked_bitmap: &[u8],
+    tracked_bitmap: &TrackedSiteLookup,
     frag_id: u32,
     r1: &ReadAlignment,
     r1_seq: &[u8],
@@ -2249,8 +2347,7 @@ fn accumulate_paired_into_pileup(
     let u_s = union_start.min(target.seq_len);
     let u_e = union_end.min(target.seq_len);
     let d_base = target.depth_offset as usize;
-    let has_tracked = !result.tracked_sites.is_empty()
-        && tracked_span_has_any(tracked_bitmap, d_base + u_s as usize, d_base + u_e as usize);
+    let has_tracked = tracked_bitmap.span_has_any(d_base + u_s as usize, d_base + u_e as usize);
 
     // Post-alignment concordant dovetail safety guard: any base extending past the opposite mate's
     // 5' ligation boundary is read-through adapter (even if sequencing errors broke pre-trim).
@@ -2500,18 +2597,8 @@ fn accumulate_paired_into_pileup(
         let d_idx = d_base + local_pos as usize;
         result.inc_depth(d_idx);
 
-        if has_tracked && ((tracked_bitmap[d_idx >> 3] >> (d_idx & 7)) & 1) != 0 {
-            if let Some((t_ref, t_alt, counts)) =
-                result.tracked_sites.get_mut(&pack_genomic_key(r1.chrom_id, gpos))
-            {
-                if base == *t_ref {
-                    counts.ref_cnt += 1;
-                } else if base == *t_alt {
-                    counts.alt_cnt += 1;
-                } else if base != b'N' {
-                    counts.other_cnt += 1;
-                }
-            }
+        if has_tracked && tracked_bitmap.bit_is_set(d_idx) {
+            tracked_bitmap.record_base(result, r1.chrom_id, gpos, base, is_rc);
         }
 
         let ref_b = merge_ref_buf[(local_pos - u_s) as usize];

@@ -1,16 +1,18 @@
-//! Companion `.sann` v1 (and Loris `.lann` v1) zero-copy `mmap` annotation DB backed by
-//! `genomics-anno::ann` (zero `unsafe` in `spurfowl-core`).
+//! Companion `.gann v1` (`GENANN01`) — plus legacy `.sann v1` (`SPURAN01`) and Loris `.lann v1`
+//! (`LORISAN1`) — zero-copy `mmap` annotation DB backed by `genomics-anno::ann` (zero `unsafe` in
+//! `spurfowl-core`).
 
 pub use genomics_anno::ann::{
     compute_sann_header_crc32 as compute_ann_header_crc32, pack_microbial_entry,
-    unpack_microbial_kmer, unpack_microbial_taxon, AnnDbKind, AnnSectionEntry, CellLineGenotype,
-    CellLineRecord, FpSnpRecord, GnomadSnpRecord, HotspotRecord, MaskedRegionKind,
+    unpack_microbial_kmer, unpack_microbial_taxon, AnnDbKind, AnnFormat, AnnSectionEntry,
+    CellLineGenotype, CellLineRecord, FpSnpRecord, GannBuffers, GannChromRecord, GannHeader,
+    GannSectionTag, GnomadSnpRecord, HotspotRecord, LannBuffers, MaskedRegionKind,
     MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord, SannBuffers,
     SannChromRecord as AnnChromRecord, SannHeader as AnnHeader, SannSectionTag as AnnSectionTag,
     StrRef, ANN_VERSION as SANN_VERSION, FLAG_HAS_CELL_LINES, FLAG_HAS_SECTION_CRC32, FP_FLAG_CHRX,
-    GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT,
+    GANN_MAGIC, GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT,
     HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_INDEL,
-    HOTSPOT_FLAG_TSG_NMD_RESCUE, MICROBIAL_TAXON_BITS, MICROBIAL_TAXON_MASK,
+    HOTSPOT_FLAG_TSG_NMD_RESCUE, LANN_MAGIC, MICROBIAL_TAXON_BITS, MICROBIAL_TAXON_MASK,
     SANN_FLAG_HAS_MICROBIAL as FLAG_HAS_MICROBIAL, SANN_FLAG_HAS_PON as FLAG_HAS_PON, SANN_MAGIC,
     SECTION_ALIGN, TAXON_SHARED_BACTERIA, TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
     TAXON_SHARED_VIRUS,
@@ -24,14 +26,27 @@ use rustc_hash::FxHashMap;
 use std::ops::Deref;
 use std::path::Path;
 
-/// Write a validated, 64-byte-aligned `.sann v1` (`SPURAN01`) file atomically via `genomics-anno`.
+/// Write a validated, 64-byte-aligned canonical `.gann v1` (`GENANN01`) file atomically via `genomics-anno`.
+pub fn write_gann(path: &Path, buffers: &GannBuffers) -> Result<()> {
+    genomics_anno::ann::write_gann(path, buffers)?;
+    Ok(())
+}
+
+/// Write a validated, 64-byte-aligned legacy `.sann v1` (`SPURAN01`) file atomically via `genomics-anno`.
 pub fn write_sann(path: &Path, buffers: &SannBuffers) -> Result<()> {
     genomics_anno::ann::write_sann(path, buffers)?;
     Ok(())
 }
 
-/// Zero-copy memory-mapped companion DB reader supporting BOTH `.sann v1` (`SPURAN01`) and
-/// Loris `.lann v1` (`LORISAN1`) files cleanly via `genomics-anno::ann::MmapAnn`.
+/// Write a validated, 64-byte-aligned legacy `.lann v1` (`LORISAN1`) file atomically via `genomics-anno`.
+pub fn write_lann(path: &Path, buffers: &LannBuffers) -> Result<()> {
+    genomics_anno::ann::write_lann(path, buffers)?;
+    Ok(())
+}
+
+/// Zero-copy memory-mapped companion DB reader transparently supporting canonical `.gann v1`
+/// (`GENANN01`), legacy Loris `.lann v1` (`LORISAN1`), and legacy Spurfowl `.sann v1` (`SPURAN01`)
+/// via `genomics-anno::ann::MmapAnn`.
 pub struct MmapAnn {
     inner: genomics_anno::ann::MmapAnn,
     header_compat: AnnHeader,
@@ -47,12 +62,12 @@ impl Deref for MmapAnn {
 }
 
 impl MmapAnn {
-    /// Open and strictly verify a `.sann v1` or `.lann v1` companion database.
+    /// Open and strictly verify a `.gann v1`, `.lann v1`, or `.sann v1` companion database.
     pub fn open(path: &Path) -> Result<Self> {
         let inner = genomics_anno::ann::MmapAnn::open(path)?;
         let s = inner.summary();
         let mut header_compat = AnnHeader::zeroed();
-        header_compat.magic = SANN_MAGIC;
+        header_compat.magic = inner.format().magic();
         header_compat.format_version = SANN_VERSION;
         header_compat.flags = s.raw_flags;
         header_compat.num_chroms = s.num_chroms as u32;
@@ -71,6 +86,11 @@ impl MmapAnn {
             inner,
             header_compat,
         })
+    }
+
+    #[inline]
+    pub fn format(&self) -> AnnFormat {
+        self.inner.format()
     }
 
     #[inline]
