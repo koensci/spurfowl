@@ -1,7 +1,7 @@
-//! `spurfowl-core`: pure-Rust (`#![deny(unsafe_code)]`), single-pass, zero-BAM Whole Exome
+//! `spurfowl-core`: pure-Rust (`#![forbid(unsafe_code)]`), single-pass, zero-BAM Whole Exome
 //! Sequencing (WES) & targeted DNA panel genomic profiling engine.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod active_region;
 pub mod adapter;

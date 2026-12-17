@@ -16,12 +16,13 @@ description = "Core pure-Rust, single-pass, zero-BAM Whole Exome Sequencing (WES
 bytemuck.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+genomics-anno.workspace = true
+genomics-core.workspace = true
+genomics-qc.workspace = true
 memchr.workspace = true
-memmap2.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
-statrs.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

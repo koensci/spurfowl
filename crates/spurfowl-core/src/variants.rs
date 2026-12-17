@@ -21,10 +21,8 @@ use crate::sann::{
     MmapAnn, SannBinding, HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CLINVAR_PATH,
     HOTSPOT_FLAG_TSG_NMD_RESCUE,
 };
-use flate2::write::GzEncoder;
 use flate2::Compression;
 use rustc_hash::{FxHashMap, FxHashSet};
-use statrs::function::gamma::ln_gamma;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -164,10 +162,7 @@ impl VariantCall {
 /// Natural log of binomial coefficient `ln C(n, k)`.
 #[inline]
 pub fn ln_binom(n: u32, k: u32) -> f64 {
-    if k > n {
-        return f64::NEG_INFINITY;
-    }
-    ln_gamma(n as f64 + 1.0) - ln_gamma(k as f64 + 1.0) - ln_gamma((n - k) as f64 + 1.0)
+    genomics_core::stats::ln_choose(n, k)
 }
 
 /// Exact two-sided binomial test p-value for `k` successes out of `n` trials under `p = 0.5`.
@@ -185,27 +180,9 @@ pub fn binom_two_sided_p_half(k: u32, n: u32) -> f64 {
 }
 
 /// Exact two-sided Fisher's exact test p-value for 2x2 table `[[a, b], [c, d]]`.
+#[inline]
 pub fn fisher_exact_two_sided(a: u32, b: u32, c: u32, d: u32) -> f64 {
-    let r1 = a + b;
-    let r2 = c + d;
-    let c1 = a + c;
-    let n = r1 + r2;
-    if n == 0 {
-        return 1.0;
-    }
-    let ln_denom = ln_binom(n, c1);
-    let hyper_p = |x: u32| -> f64 { (ln_binom(r1, x) + ln_binom(r2, c1 - x) - ln_denom).exp() };
-    let p_obs = hyper_p(a);
-    let x_min = c1.saturating_sub(r2);
-    let x_max = r1.min(c1);
-    let mut sum = 0.0f64;
-    for x in x_min..=x_max {
-        let px = hyper_p(x);
-        if px <= p_obs * (1.0 + 1e-10) {
-            sum += px;
-        }
-    }
-    sum.min(1.0)
+    genomics_core::stats::fisher_exact_2x2(a, b, c, d)
 }
 
 /// Overdispersion-dampened diploid genotype likelihoods `LL(0/0), LL(0/1), LL(1/1)`, Phred `PL`,
@@ -1313,7 +1290,7 @@ pub fn write_vcf_filter_headers(w: &mut impl Write) -> Result<()> {
 
 pub fn write_variants_tsv_gz(path: &Path, calls: &[VariantCall]) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = crate::io::BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tType\tFilter\tMode\tGT\tGQ\tQUAL\tDP\tRef_Cnt\tAlt_Cnt\tVAF\tAlt_Fwd\tAlt_Rev\tAlt_F1R2\tAlt_F2R1\tMean_BQ\tMean_MAPQ\tOrient_P\tStrand_P\tGnomAD_AF\tHotspot\tTier\tGene\tTranscript\tConsequence\tHGVSc\tHGVSp\tNMD_Sensitive\tNMD_Escape"
@@ -1356,9 +1333,7 @@ pub fn write_variants_tsv_gz(path: &Path, calls: &[VariantCall]) -> Result<()> {
             c.orf.nmd_escape.as_str(),
         )?;
     }
-    w.flush()?;
-    let gz = w.into_inner().map_err(|e| e.into_error())?;
-    gz.finish()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -1369,7 +1344,7 @@ pub fn write_variants_vcf_gz(
     calls: &[VariantCall],
 ) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = crate::io::BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=spurfowl-v{}", env!("CARGO_PKG_VERSION"))?;
     for c in idx.chroms() {
@@ -1429,9 +1404,7 @@ pub fn write_variants_vcf_gz(
             c.mean_mapq,
         )?;
     }
-    w.flush()?;
-    let gz = w.into_inner().map_err(|e| e.into_error())?;
-    gz.finish()?;
+    w.finish()?;
     Ok(())
 }
 

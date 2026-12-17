@@ -765,6 +765,13 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
 
     r.verify_trailing_crc_and_eof()?;
 
+    let mut microbial_accum = MicrobialAccum::new(taxon_reads.len());
+    microbial_accum.unmapped_screened = unmapped_screened;
+    microbial_accum.taxon_reads = taxon_reads;
+    microbial_accum.taxon_unique_kmers = taxon_unique_kmers;
+    microbial_accum.shared_reads = shared_reads;
+    microbial_accum.shared_unique_kmers = shared_unique_kmers;
+
     Ok((
         ProfileResult {
             target_depth,
@@ -779,13 +786,7 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
             indel_hints,
             tracked_sites,
             msi_counts,
-            microbial_accum: MicrobialAccum {
-                unmapped_screened,
-                taxon_reads,
-                taxon_unique_kmers,
-                shared_reads,
-                shared_unique_kmers,
-            },
+            microbial_accum,
             qc: StreamQcStats {
                 total_fragments,
                 total_reads,

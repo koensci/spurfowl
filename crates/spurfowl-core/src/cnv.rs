@@ -24,8 +24,8 @@ use crate::variants::ln_binom;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::stats::{ln_gamma, regularized_gamma_p};
 use rustc_hash::{FxHashMap, FxHashSet};
-use statrs::function::gamma::ln_gamma;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -619,7 +619,7 @@ pub fn call_cnv_and_purity_full(
             if let Some(ann_cid) = b.sidx_to_ann.get(cid as usize).copied().flatten() {
                 if matches!(
                     a.is_masked(ann_cid, pos),
-                    Some(MaskedRegionKind::HlaMhc | MaskedRegionKind::SegDupParalog)
+                    Some(MaskedRegionKind::Hla | MaskedRegionKind::SegDupParalog)
                 ) {
                     continue;
                 }
@@ -997,7 +997,7 @@ fn expected_folded_baf(mu: f64, mean_dp: f64) -> f64 {
     let d = m - 0.5;
     let z = d / (sd * std::f64::consts::SQRT_2);
     let exp_f = 0.5
-        + d * statrs::function::erf::erf(z)
+        + d * regularized_gamma_p(0.5, z * z)
         + sd * (2.0 / std::f64::consts::PI).sqrt() * (-(d * d) / (2.0 * sd * sd)).exp();
     exp_f.clamp(0.50, 0.995)
 }

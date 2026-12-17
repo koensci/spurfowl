@@ -590,9 +590,9 @@ fn align_paired_wave(
     idx: &MmapIndex,
     active_chunks: &[PairedQualChunk],
     adapter_profile: &AdapterProfile,
-    microbial_screen: Option<&MicrobialScreenIndex>,
+    microbial_screen: &MicrobialScreenIndex<'_>,
     cfg: &ProfileConfig,
-) -> Vec<Vec<AlignedPairRef>> {
+) -> (Vec<Vec<AlignedPairRef>>, MicrobialAccum) {
     let mut sub_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(active_chunks.len() * 8);
     for (ci, ch) in active_chunks.iter().enumerate() {
         let n = ch.len();
@@ -604,11 +604,13 @@ fn align_paired_wave(
         }
     }
 
-    let sub_results: Vec<(usize, Vec<AlignedPairRef>)> = sub_tasks
+    let num_taxa = microbial_screen.inner().num_taxa();
+    let sub_results: Vec<(usize, Vec<AlignedPairRef>, Option<MicrobialAccum>)> = sub_tasks
         .into_par_iter()
         .map_init(AlignScratch::new, |scratch, (ci, start, end)| {
             let ch = &active_chunks[ci];
             let mut out = Vec::with_capacity(end - start);
+            let mut local_microbial: Option<MicrobialAccum> = None;
             for i in start..end {
                 let raw_s1 = ch.r1.seq(i);
                 let raw_q1 = ch.r1.qual(i);
@@ -688,16 +690,14 @@ fn align_paired_wave(
                         out.push(AlignedPairRef::OffTargetDecoy { trim_flags });
                     }
                     PairedAlignOutcome::Unmapped => {
-                        let mhit = microbial_screen
-                            .and_then(|ms| ms.screen_fragment(s1, Some(s2)));
-                        out.push(AlignedPairRef::Unmapped {
-                            trim_flags,
-                            microbial_hit: mhit,
-                        });
+                        let acc = local_microbial
+                            .get_or_insert_with(|| MicrobialAccum::new(num_taxa));
+                        microbial_screen.screen_unmapped_fragment(s1, Some(s2), acc);
+                        out.push(AlignedPairRef::Unmapped { trim_flags });
                     }
                 }
             }
-            (ci, out)
+            (ci, out, local_microbial)
         })
         .collect();
 
@@ -705,10 +705,14 @@ fn align_paired_wave(
         .iter()
         .map(|ch| Vec::with_capacity(ch.len()))
         .collect();
-    for (ci, mut part) in sub_results {
+    let mut wave_microbial = MicrobialAccum::new(num_taxa);
+    for (ci, mut part, local_m) in sub_results {
         aligned_wave[ci].append(&mut part);
+        if let Some(m) = local_m {
+            wave_microbial.merge_from(m);
+        }
     }
-    aligned_wave
+    (aligned_wave, wave_microbial)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,6 +722,7 @@ fn merge_paired_wave(
     tracked_bitmap: &[u8],
     active_chunks: &[PairedQualChunk],
     aligned_wave: Vec<Vec<AlignedPairRef>>,
+    wave_microbial: MicrobialAccum,
     store_umis: bool,
     cfg: &ProfileConfig,
     scratch: &mut PairedMergeScratch,
@@ -726,6 +731,7 @@ fn merge_paired_wave(
     alt_store: &mut TwoTierAltStore,
     active_collector: &mut ActiveRegionCollector,
 ) {
+    result.microbial_accum.merge_from(wave_microbial);
     for (ci, chunk_vec) in aligned_wave.into_iter().enumerate() {
         scratch.best_in_chunk.clear();
         if store_umis {
@@ -1057,10 +1063,7 @@ fn merge_paired_wave(
                     }
                     result.qc.off_target_decoy_fragments += 1;
                 }
-                AlignedPairRef::Unmapped {
-                    trim_flags,
-                    microbial_hit,
-                } => {
+                AlignedPairRef::Unmapped { trim_flags } => {
                     if (trim_flags & 1) != 0 {
                         result.qc.adapter_trimmed_fragments += 1;
                     }
@@ -1068,10 +1071,6 @@ fn merge_paired_wave(
                         result.qc.polyg_trimmed_fragments += 1;
                     }
                     result.qc.unmapped_fragments += 1;
-                    result.microbial_accum.unmapped_screened += 1;
-                    if let Some((tax, kms)) = microbial_hit {
-                        result.microbial_accum.record(tax, &kms);
-                    }
                 }
             }
         }
@@ -1107,7 +1106,6 @@ enum AlignedPairRef {
     },
     Unmapped {
         trim_flags: u8,
-        microbial_hit: Option<(u16, SmallVec<[u32; 8]>)>,
     },
 }
 
@@ -1126,7 +1124,6 @@ enum AlignedSingleRef {
     },
     Unmapped {
         trim_flags: u8,
-        microbial_hit: Option<(u16, SmallVec<[u32; 8]>)>,
     },
 }
 
@@ -1140,7 +1137,7 @@ pub fn run_single_pass_profile(
     let total_padded = idx.header().total_padded_bp as usize;
     let num_targets = idx.targets().len();
     let msi_index = MsiTargetIndex::build(idx);
-    let microbial_screen = ann.and_then(MicrobialScreenIndex::build);
+    let microbial_screen = MicrobialScreenIndex::build(ann);
 
     // Pre-populate tracked sites AND 1-bit tracked_site_bitmap (~12 MB on 100 Mb WES!)
     let mut tracked_sites: FxHashMap<u64, (u8, u8, TrackedSiteCounts)> = FxHashMap::default();
@@ -1234,6 +1231,7 @@ pub fn run_single_pass_profile(
                 chunk_pool: Vec<PairedQualChunk>,
                 filled: usize,
                 aligned_wave: Vec<Vec<AlignedPairRef>>,
+                wave_microbial: MicrobialAccum,
                 snap_io: std::time::Duration,
                 snap_align: std::time::Duration,
             }
@@ -1264,14 +1262,14 @@ pub fn run_single_pass_profile(
                         let mut filled = 0usize;
                         let mut err = None;
                         for ch in &mut pool {
-                            match reader.fill_chunk(ch, chunk_id, chunk_size) {
+                            match reader.fill_chunk_single_thread(ch, chunk_id, chunk_size) {
                                 Ok(true) => {
                                     chunk_id += 1;
                                     filled += 1;
                                 }
                                 Ok(false) => break,
                                 Err(e) => {
-                                    err = Some(e);
+                                    err = Some(e.into());
                                     break;
                                 }
                             }
@@ -1296,6 +1294,7 @@ pub fn run_single_pass_profile(
                             chunk_pool,
                             filled,
                             aligned_wave,
+                            wave_microbial,
                             snap_io,
                             snap_align,
                         } = msg;
@@ -1306,6 +1305,7 @@ pub fn run_single_pass_profile(
                             tracked_ref,
                             &chunk_pool[..filled],
                             aligned_wave,
+                            wave_microbial,
                             store_umis,
                             cfg,
                             &mut mscratch,
@@ -1368,11 +1368,11 @@ pub fn run_single_pass_profile(
                     });
 
                     let t1 = std::time::Instant::now();
-                    let aligned_wave = align_paired_wave(
+                    let (aligned_wave, wave_microbial) = align_paired_wave(
                         idx,
                         &chunk_pool[..filled],
                         adapter_profile,
-                        microbial_screen.as_ref(),
+                        &microbial_screen,
                         cfg,
                     );
                     t_align += t1.elapsed();
@@ -1381,6 +1381,7 @@ pub fn run_single_pass_profile(
                             chunk_pool,
                             filled,
                             aligned_wave,
+                            wave_microbial,
                             snap_io: t_io,
                             snap_align: t_align,
                         })
@@ -1411,14 +1412,14 @@ pub fn run_single_pass_profile(
                         let mut filled = 0usize;
                         let mut err = None;
                         for ch in &mut pool {
-                            match reader.fill_chunk(ch, chunk_id, chunk_size) {
+                            match reader.fill_chunk_single_thread(ch, chunk_id, chunk_size) {
                                 Ok(true) => {
                                     chunk_id += 1;
                                     filled += 1;
                                 }
                                 Ok(false) => break,
                                 Err(e) => {
-                                    err = Some(e);
+                                    err = Some(e.into());
                                     break;
                                 }
                             }
@@ -1468,11 +1469,11 @@ pub fn run_single_pass_profile(
                     });
 
                     let t1 = std::time::Instant::now();
-                    let aligned_wave = align_paired_wave(
+                    let (aligned_wave, wave_microbial) = align_paired_wave(
                         idx,
                         &chunk_pool[..filled],
                         adapter_profile,
-                        microbial_screen.as_ref(),
+                        &microbial_screen,
                         cfg,
                     );
                     t_align += t1.elapsed();
@@ -1483,6 +1484,7 @@ pub fn run_single_pass_profile(
                         &tracked_bitmap,
                         &chunk_pool[..filled],
                         aligned_wave,
+                        wave_microbial,
                         store_umis,
                         cfg,
                         &mut mscratch,
@@ -1551,11 +1553,13 @@ pub fn run_single_pass_profile(
                 }
             });
             let t1 = std::time::Instant::now();
-            let aligned_wave: Vec<Vec<AlignedSingleRef>> = active_chunks
+            let num_taxa_se = microbial_screen.inner().num_taxa();
+            let aligned_wave: Vec<(Vec<AlignedSingleRef>, Option<MicrobialAccum>)> = active_chunks
                 .par_iter()
                 .map_init(AlignScratch::new, |scratch, ch| {
                     let n = ch.len();
                     let mut out = Vec::with_capacity(n);
+                    let mut local_microbial: Option<MicrobialAccum> = None;
                     for i in 0..n {
                         let raw_seq = ch.seq(i);
                         let raw_qual = ch.qual(i);
@@ -1591,22 +1595,22 @@ pub fn run_single_pass_profile(
                                 out.push(AlignedSingleRef::OffTargetDecoy { trim_flags });
                             }
                             SingleAlignOutcome::Unmapped => {
-                                let mhit = microbial_screen
-                                    .as_ref()
-                                    .and_then(|ms| ms.screen_fragment(seq, None));
-                                out.push(AlignedSingleRef::Unmapped {
-                                    trim_flags,
-                                    microbial_hit: mhit,
-                                });
+                                let acc = local_microbial
+                                    .get_or_insert_with(|| MicrobialAccum::new(num_taxa_se));
+                                microbial_screen.screen_unmapped_fragment(seq, None, acc);
+                                out.push(AlignedSingleRef::Unmapped { trim_flags });
                             }
                         }
                     }
-                    out
+                    (out, local_microbial)
                 })
                 .collect();
             t_align += t1.elapsed();
             let t2 = std::time::Instant::now();
-            for (ci, chunk_vec) in aligned_wave.into_iter().enumerate() {
+            for (ci, (chunk_vec, local_m)) in aligned_wave.into_iter().enumerate() {
+                if let Some(m) = local_m {
+                    result.microbial_accum.merge_from(m);
+                }
                 best_in_chunk.clear();
                 if store_umis {
                     umi_members_se.clear();
@@ -1732,10 +1736,7 @@ pub fn run_single_pass_profile(
                             }
                             result.qc.off_target_decoy_fragments += 1;
                         }
-                        AlignedSingleRef::Unmapped {
-                            trim_flags,
-                            microbial_hit,
-                        } => {
+                        AlignedSingleRef::Unmapped { trim_flags } => {
                             if (trim_flags & 1) != 0 {
                                 result.qc.adapter_trimmed_fragments += 1;
                             }
@@ -1743,10 +1744,6 @@ pub fn run_single_pass_profile(
                                 result.qc.polyg_trimmed_fragments += 1;
                             }
                             result.qc.unmapped_fragments += 1;
-                            result.microbial_accum.unmapped_screened += 1;
-                            if let Some((tax, kms)) = microbial_hit {
-                                result.microbial_accum.record(tax, &kms);
-                            }
                         }
                     }
                 }

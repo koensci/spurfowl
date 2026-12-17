@@ -558,7 +558,7 @@ fn test_spurfowl_end_to_end_wes_suite() {
     assert_eq!(standalone_msi.status, "MSI_High");
 
     // Verify Mycoplasma contamination detected cleanly from unmapped reads!
-    let mrep = summarize_microbial(&ann, &t_prof.microbial_accum, t_prof.qc.total_fragments);
+    let mrep = summarize_microbial(Some(&ann), &t_prof.microbial_accum, t_prof.qc.total_fragments);
     assert_eq!(mrep.mycoplasma_status, "Contaminated", "Expected Mycoplasma Contaminated, got {:?}", mrep);
     let _ = Path::new("");
 }
@@ -1290,22 +1290,27 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
     );
 
     // 2c. Distinct-kmer microbial screening:
-    let mscreen = MicrobialScreenIndex::build(&ann).unwrap();
+    let mscreen = MicrobialScreenIndex::build(Some(&ann));
     let seq_a = gen_dna(55501, 2_000);
     let seq_b = gen_dna(55502, 2_000);
-    // Single 25-mer duplicated on BOTH R1 and R2 -> only 1 distinct k-mer -> MUST return None!
+    // Single 25-mer duplicated on BOTH R1 and R2 -> only 1 distinct k-mer -> MUST NOT trigger hit!
+    let mut acc1 = spurfowl_core::microbial::MicrobialAccum::new(ann.microbial_taxa().len());
+    mscreen.screen_unmapped_fragment(&seq_a[100..125], Some(&seq_a[100..125]), &mut acc1);
     assert!(
-        mscreen.screen_fragment(&seq_a[100..125], Some(&seq_a[100..125])).is_none(),
+        acc1.taxon_reads.iter().all(|&c| c == 0) && acc1.shared_reads.iter().all(|&c| c == 0),
         "Overlapping R1+R2 hitting only 1 single k-mer must NOT trigger microbial hit!"
     );
-    // 1 k-mer from taxon A + 1 k-mer from taxon B -> neither taxon has >=2 distinct k-mers -> MUST return None!
+    // 1 k-mer from taxon A + 1 k-mer from taxon B -> neither taxon has >=2 distinct k-mers -> MUST NOT trigger species hit!
+    let mut acc2 = spurfowl_core::microbial::MicrobialAccum::new(ann.microbial_taxa().len());
+    mscreen.screen_unmapped_fragment(&seq_a[100..125], Some(&seq_b[100..125]), &mut acc2);
     assert!(
-        mscreen.screen_fragment(&seq_a[100..125], Some(&seq_b[100..125])).is_none(),
-        "1+1 split tie across two taxa must NOT trigger microbial hit!"
+        acc2.taxon_reads.iter().all(|&c| c == 0),
+        "1+1 split tie across two taxa must NOT trigger a species-level microbial hit!"
     );
     // >=2 distinct k-mers from taxon A -> MUST detect taxon 0!
-    let hit = mscreen.screen_fragment(&seq_a[100..140], None);
-    assert!(hit.is_some() && hit.as_ref().unwrap().0 == 0 && hit.as_ref().unwrap().1.len() >= 2);
+    let mut acc3 = spurfowl_core::microbial::MicrobialAccum::new(ann.microbial_taxa().len());
+    mscreen.screen_unmapped_fragment(&seq_a[100..140], None, &mut acc3);
+    assert!(acc3.taxon_reads[0] == 1 && acc3.taxon_unique_kmers[0].len() >= 2);
 
     // 3. Paired TV-distance MSI on germline-polymorphic repeat:
     //    If index has >= 1 MSI locus, verify TV distance catches a shift from (ref + ref-2) to (ref + ref-5)!

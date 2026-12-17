@@ -43,4 +43,49 @@ impl SpurfowlError {
     }
 }
 
+impl From<genomics_core::CoreError> for SpurfowlError {
+    fn from(e: genomics_core::CoreError) -> Self {
+        match e {
+            genomics_core::CoreError::Io(io) => Self::Io(io),
+            genomics_core::CoreError::IoPath { path, source } => Self::IoPath {
+                path: path.display().to_string(),
+                source,
+            },
+            genomics_core::CoreError::InvalidContainer(s) => Self::InvalidIndex(s),
+            genomics_core::CoreError::Parse(s) => Self::Parse(s),
+            genomics_core::CoreError::InvalidParam(s) => Self::Config(s),
+        }
+    }
+}
+
+impl From<genomics_qc::QcError> for SpurfowlError {
+    fn from(e: genomics_qc::QcError) -> Self {
+        match e {
+            genomics_qc::QcError::Core(c) => Self::from(c),
+            genomics_qc::QcError::Io(io) => Self::Io(io),
+            genomics_qc::QcError::IoPath { path, source } => Self::IoPath {
+                path: path.display().to_string(),
+                source,
+            },
+            genomics_qc::QcError::InvalidFpdb(s) => Self::InvalidDb(s),
+            genomics_qc::QcError::InvalidParam(s) => Self::Config(s),
+        }
+    }
+}
+
+impl From<genomics_anno::AnnoError> for SpurfowlError {
+    fn from(e: genomics_anno::AnnoError) -> Self {
+        match e {
+            genomics_anno::AnnoError::Core(c) => Self::from(c),
+            genomics_anno::AnnoError::Io(io) => Self::Io(io),
+            genomics_anno::AnnoError::IoPath { path, source } => Self::IoPath {
+                path: path.display().to_string(),
+                source,
+            },
+            genomics_anno::AnnoError::InvalidAnn(s) => Self::InvalidDb(s),
+            genomics_anno::AnnoError::InvalidGtf(s) => Self::Parse(s),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, SpurfowlError>;

@@ -10,13 +10,12 @@ use crate::microbial::{
 };
 use crate::seq::{base_to_2bit, canonical_chrom};
 use crate::sann::format::{
-    pack_microbial_entry, write_sann, AnnChromRecord, AnnHeader, CellLineGenotype, CellLineRecord,
+    pack_microbial_entry, write_sann, AnnChromRecord, CellLineGenotype, CellLineRecord,
     FpSnpRecord, GnomadSnpRecord, HotspotRecord, MaskedRegionKind, MaskedRegionRecord,
-    MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord, StrRef, SannBuffers, FP_FLAG_CHRX,
+    MicrobialCategory, MicrobialTaxonRecord, PonSiteRecord, SannBuffers, StrRef, FP_FLAG_CHRX,
     GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT,
     HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_INDEL, HOTSPOT_FLAG_TSG_NMD_RESCUE,
 };
-use bytemuck::Zeroable;
 use flate2::read::MultiGzDecoder;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -151,7 +150,7 @@ fn open_maybe_gz(path: &Path) -> Result<Box<dyn BufRead>> {
 /// Built-in GRCh38 biological/problematic masks (HLA/MHC, major paralog/Ig/TCR loci).
 fn builtin_grch38_masks() -> &'static [(&'static str, u32, u32, MaskedRegionKind, &'static str)] {
     &[
-        ("chr6", 28_510_120, 33_480_577, MaskedRegionKind::HlaMhc, "MHC_HLA"),
+        ("chr6", 28_510_120, 33_480_577, MaskedRegionKind::Hla, "MHC_HLA"),
         ("chr14", 105_586_437, 106_879_844, MaskedRegionKind::SegDupParalog, "IGH_locus"),
         ("chr2", 88_857_361, 90_235_368, MaskedRegionKind::SegDupParalog, "IGK_locus"),
         ("chr22", 22_026_076, 22_922_913, MaskedRegionKind::SegDupParalog, "IGL_locus"),
@@ -493,15 +492,14 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
                         .get(sid)
                         .cloned()
                         .unwrap_or_else(|| (sid.to_owned(), sid.to_owned(), "Unknown".to_owned()));
-                    cell_lines.push(CellLineRecord {
-                        model_id: pool.intern(sid),
-                        name: pool.intern(&name),
-                        patient_id: pool.intern(&pid),
-                        lineage: pool.intern(&lin),
-                        synonyms: pool.intern("."),
-                        flags: 0,
-                        _pad: 0,
-                    });
+                    cell_lines.push(CellLineRecord::new_sann(
+                        pool.intern(sid),
+                        pool.intern(&name),
+                        pool.intern(&pid),
+                        pool.intern(&lin),
+                        pool.intern("."),
+                        0,
+                    ));
                 }
 
                 // Collect rows first so fp_snps can be auto-populated if fp_snps_path was omitted
@@ -577,7 +575,7 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
                 chrom_id: cid,
                 start: s,
                 end: e,
-                kind: kind as u32,
+                kind: kind.to_sann_u32(),
                 label: pool.intern(label),
             });
         }
@@ -608,7 +606,7 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
                 chrom_id: cid,
                 start: start.saturating_add(1),
                 end,
-                kind: MaskedRegionKind::Custom as u32,
+                kind: MaskedRegionKind::Custom.to_sann_u32(),
                 label,
             });
         }
@@ -682,7 +680,7 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
                 name: pool.intern(name),
                 accession: pool.intern(acc),
                 category: cat as u32,
-                unique_kmer_count: 0,
+                indexed_kmers: 0,
             });
             taxon_cats.push(cat);
 
@@ -737,25 +735,12 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
                 continue;
             }
             if (owner as usize) < microbial_taxa.len() {
-                microbial_taxa[owner as usize].unique_kmer_count += 1;
+                microbial_taxa[owner as usize].indexed_kmers += 1;
             }
             microbial_kmers.push(pack_microbial_entry(km, owner));
         }
         microbial_kmers.sort_unstable();
     }
-
-    let mut header = AnnHeader::zeroed();
-    header.num_chroms = chroms.records.len() as u32;
-    header.num_gnomad_snps = gnomad_snps.len() as u32;
-    header.num_hotspots = hotspots.len() as u32;
-    header.num_pon_sites = pon_sites.len() as u32;
-    header.num_fp_snps = fp_snps.len() as u32;
-    header.num_cell_lines = cell_lines.len() as u32;
-    header.num_masked_regions = masked_regions.len() as u32;
-    header.num_microbial_taxa = microbial_taxa.len() as u32;
-    header.microbial_k = DEFAULT_MICROBIAL_K;
-    header.microbial_stride_shift = stride_shift;
-    header.num_microbial_kmers = microbial_kmers.len() as u64;
 
     let stats = BuildDbStats {
         num_chroms: chroms.records.len(),
@@ -769,8 +754,8 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         num_microbial_kmers: microbial_kmers.len(),
     };
 
-    let mut buffers = SannBuffers {
-        header,
+    let buffers = SannBuffers {
+        flags: 0,
         string_pool: pool.buf,
         chroms: chroms.records,
         gnomad_snps,
@@ -780,11 +765,13 @@ pub fn build_sann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         cell_lines,
         cell_line_genotypes,
         masked_regions,
+        microbial_k: DEFAULT_MICROBIAL_K,
+        microbial_stride_shift: stride_shift,
         microbial_taxa,
         microbial_kmers,
     };
 
-    write_sann(out_path, &mut buffers)?;
+    write_sann(out_path, &buffers)?;
     Ok(stats)
 }
 

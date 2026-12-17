@@ -1,7 +1,7 @@
 //! `spurfowl`: pure-Rust, single-pass, zero-BAM Whole Exome Sequencing (WES) & targeted DNA panel
 //! genomic profiler.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
 use std::fs::File;
@@ -615,12 +615,23 @@ fn run() -> Result<()> {
                     } else if let Some(m) = fp.top_matches.first() {
                         fp_top = format!("{}({})", m.name, m.model_id);
                     }
-                    write_fingerprint_tsv(&append_suffix(&out, ".fingerprint.tsv"), &fp)?;
+                    write_fingerprint_tsv(&append_suffix(&out, ".fingerprint.tsv"), &sname, &fp)?;
                 }
                 if !a.microbial_taxa().is_empty() {
-                    let mrep = summarize_microbial(a, &profile.microbial_accum, profile.qc.total_fragments);
+                    let mrep = summarize_microbial(
+                        Some(a),
+                        &profile.microbial_accum,
+                        profile.qc.total_fragments,
+                    );
                     write_microbial_tsv(&append_suffix(&out, ".microbial.tsv"), &mrep)?;
                 }
+            } else if profile.microbial_accum.vector_reads.iter().any(|&c| c >= 2) {
+                let mrep = summarize_microbial(
+                    None,
+                    &profile.microbial_accum,
+                    profile.qc.total_fragments,
+                );
+                write_microbial_tsv(&append_suffix(&out, ".microbial.tsv"), &mrep)?;
             }
 
             // Write unified single-sample QC summary
@@ -1180,7 +1191,7 @@ fn verify_sann_binding(
     force_sann: bool,
 ) -> Result<()> {
     let any_bound = binding.sidx_to_ann.iter().any(Option::is_some);
-    if !ann.chroms().is_empty() && !any_bound {
+    if !ann.chrom_names().is_empty() && !any_bound {
         if force_sann {
             eprintln!(
                 "[spurfowl] WARNING: --force-sann set; 0 chromosomes bound between {} and .sidx",

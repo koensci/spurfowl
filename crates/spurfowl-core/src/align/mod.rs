@@ -6,8 +6,10 @@ pub mod extend;
 pub mod seed;
 
 pub use extend::{align_paired_reads, align_single_read, AlignScratch};
+pub use genomics_core::gotoh::CigarOp;
 pub use seed::SeedScratch;
 
+use genomics_core::gotoh::GotohConfig;
 use smallvec::SmallVec;
 
 /// Alignment and scoring configuration shared identically across target and competitive decoy scoring.
@@ -61,26 +63,20 @@ impl Default for AlignConfig {
     }
 }
 
-/// Compact CIGAR operation for DNA linear alignments (no `N` intron skips!).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum CigarOp {
-    Match(u16),
-    Ins(u16),
-    Del(u16),
-    SoftClip(u16),
-}
-
-impl CigarOp {
+impl AlignConfig {
+    /// Convert scoring and band parameters into [`genomics_core::gotoh::GotohConfig`].
     #[inline]
-    pub const fn len(self) -> u16 {
-        match self {
-            Self::Match(n) | Self::Ins(n) | Self::Del(n) | Self::SoftClip(n) => n,
+    pub const fn to_gotoh_config(&self) -> GotohConfig {
+        GotohConfig {
+            match_score: self.match_score,
+            mismatch_penalty: self.mismatch_penalty,
+            ambig_score: self.ambig_score,
+            gap_open: self.gap_open,
+            gap_extend: self.gap_extend,
+            clip_penalty: self.clip_penalty,
+            min_score_frac: self.min_score_frac,
+            band_width: self.band_width,
         }
-    }
-
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -171,21 +167,5 @@ pub enum PairedAlignOutcome {
 /// `as2` (across targets AND concordant whole-genome competitive decoys), and near-tie count.
 #[inline]
 pub fn compute_mapq(as1: i32, as2: i32, max_possible: i32, near_ties: u32) -> u8 {
-    if as1 <= 0 || as2 >= as1 {
-        return 0;
-    }
-    let frac = (as1 as f64 / max_possible.max(1) as f64).clamp(0.0, 1.0);
-    let mut q = if as2 <= 0 {
-        // Unique hit with no runner-up: scale cleanly with alignment identity (55% -> ~18, 100% -> 60)
-        (60.0 * ((frac - 0.35) / 0.65).clamp(0.1, 1.0)).clamp(6.0, 60.0)
-    } else {
-        let margin = (as1 - as2) as f64;
-        // 1 mismatch (6 pts in +2/-4) -> ~20, 2 mismatches (12 pts) -> ~40, >=18 pts -> 60
-        let raw = (margin * 3.35).min(60.0);
-        raw * (0.4 + 0.6 * frac)
-    };
-    if near_ties > 1 {
-        q -= 4.343 * (near_ties as f64).ln();
-    }
-    q.round().clamp(0.0, 60.0) as u8
+    genomics_core::gotoh::compute_mapq_uncapped(as1, as2, max_possible, near_ties)
 }

@@ -2,12 +2,12 @@
 //! zero-copy structs, header + per-section CRC32 & alignment/bounds verification,
 //! exact 1-bit `TargetCoreBitmap` + `CoreIntervals`, cache-compact SoA minimizer
 //! bucket tables (`u32` offsets + `u32` keys + 8-byte inline/multi `MinSlot`),
-//! and `memmap2` zero-copy reader/writer.
+//! and zero-copy [`ReadOnlyMmap`] reader/writer.
 
 use crate::error::{Result, SpurfowlError};
 use crate::seq::{canonical_chrom, get_2bit_ascii, unpack_2bit, unpack_2bit_into};
 use bytemuck::{Pod, Zeroable};
-use memmap2::Mmap;
+use genomics_core::container::ReadOnlyMmap;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -550,7 +550,7 @@ pub(crate) struct MinimizerTables<'a> {
 
 /// Zero-copy memory-mapped `.sidx` reader with full structural, alignment, and CRC32 verification.
 pub struct MmapIndex {
-    mmap: Mmap,
+    mmap: ReadOnlyMmap,
     header: IndexHeader,
     sections: [SectionEntry; SectionTag::COUNT],
     chrom_lookup: FxHashMap<String, u32>,
@@ -595,16 +595,11 @@ fn validate_str_ref(r: StrRef, pool_len: usize, ctx: &str) -> Result<()> {
 impl MmapIndex {
     /// Open and strictly verify a `.sidx` file via zero-copy OS memory mapping.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(|e| SpurfowlError::io_path(path, e))?;
-        // SAFETY: `.sidx` files are immutable read-only artifacts once written; magic, version,
-        // section presence, alignment, element divisibility, bucket bounds, StrRefs, and CRC32s
-        // are verified immediately below.
-        #[allow(unsafe_code)]
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| SpurfowlError::io_path(path, e))? };
+        let mmap = ReadOnlyMmap::open(path)?;
         Self::from_mmap(mmap)
     }
 
-    fn from_mmap(mmap: Mmap) -> Result<Self> {
+    fn from_mmap(mmap: ReadOnlyMmap) -> Result<Self> {
         let raw: &[u8] = &mmap;
         let hdr_size = std::mem::size_of::<IndexHeader>();
         if raw.len() < hdr_size {
@@ -674,6 +669,12 @@ impl MmapIndex {
                 return Err(SpurfowlError::InvalidIndex(format!("duplicate section {:?}", tag)));
             }
             seen[slot] = true;
+            if entry.byte_offset < table_end as u64 {
+                return Err(SpurfowlError::InvalidIndex(format!(
+                    "section {:?} offset {} overlaps header/section table ({table_end})",
+                    tag, entry.byte_offset
+                )));
+            }
             let end = entry
                 .byte_offset
                 .checked_add(entry.byte_len)

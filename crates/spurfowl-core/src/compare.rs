@@ -25,7 +25,6 @@ use crate::variants::{
     call_variants, fisher_exact_two_sided, matched_repeat_tract_len, vcf_escape_info,
     write_vcf_filter_headers, CallingMode, VariantCall, VariantCallConfig,
 };
-use flate2::write::GzEncoder;
 use flate2::Compression;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -443,8 +442,8 @@ fn compute_dbfree_kinship(
     }
     cand_keys.sort_unstable();
 
-    let mut gt_t = Vec::new();
-    let mut gt_n = Vec::new();
+    let mut calls_t = FxHashMap::default();
+    let mut calls_n = FxHashMap::default();
     for akey in cand_keys {
         let (cid, pos, _) = unpack_alt_key(akey);
         let n_alt = normal.alt_obs.get(&akey).map(|o| o.total()).unwrap_or(0);
@@ -461,32 +460,34 @@ fn compute_dbfree_kinship(
             continue;
         }
         let gn = if n_af < 0.12 {
-            0u8
+            crate::sann::CellLineGenotype::HomRef
         } else if n_af > 0.85 {
-            2u8
+            crate::sann::CellLineGenotype::HomAlt
         } else {
-            1u8
+            crate::sann::CellLineGenotype::Het
         };
         let gt = if t_af < 0.12 {
-            0u8
+            crate::sann::CellLineGenotype::HomRef
         } else if t_af > 0.85 {
-            2u8
+            crate::sann::CellLineGenotype::HomAlt
         } else {
-            1u8
+            crate::sann::CellLineGenotype::Het
         };
-        gt_n.push(gn);
-        gt_t.push(gt);
-        if gt_n.len() >= 4000 {
+        calls_n.insert(akey, (gn, n_af as f32, n_dp));
+        calls_t.insert(akey, (gt, t_af as f32, t_dp));
+        if calls_n.len() >= 4000 {
             break;
         }
     }
     let sv_t = SampleGenotypeVector {
         sample_name: tumor_name.to_owned(),
-        genotypes: gt_t,
+        assay_hint: "WES".to_owned(),
+        calls: calls_t,
     };
     let sv_n = SampleGenotypeVector {
         sample_name: normal_name.to_owned(),
-        genotypes: gt_n,
+        assay_hint: "WES".to_owned(),
+        calls: calls_n,
     };
     compare_genotype_vectors(&sv_t, &sv_n)
 }
@@ -632,7 +633,7 @@ fn compute_acquired_loh(
 
 pub fn write_paired_variants_tsv_gz(path: &Path, calls: &[PairedVariantCall]) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = crate::io::BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tType\tSomatic_Class\tFilter\tTumor_DP\tTumor_Ref\tTumor_Alt\tTumor_VAF\tNormal_DP\tNormal_Ref\tNormal_Alt\tNormal_VAF\tTLOD\tNLOD\tFisher_P\tF1R2\tF2R1\tMean_BQ\tMean_MAPQ\tGnomAD_AF\tHotspot\tTier\tGene\tConsequence\tHGVSc\tHGVSp\tNMD_Sensitive\tNMD_Escape"
@@ -675,9 +676,7 @@ pub fn write_paired_variants_tsv_gz(path: &Path, calls: &[PairedVariantCall]) ->
             c.orf.nmd_escape.as_str(),
         )?;
     }
-    w.flush()?;
-    let gz = w.into_inner().map_err(|e| e.into_error())?;
-    gz.finish()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -689,7 +688,7 @@ pub fn write_paired_variants_vcf_gz(
     calls: &[PairedVariantCall],
 ) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = crate::io::BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=spurfowl-somatic-v{}", env!("CARGO_PKG_VERSION"))?;
     for c in idx.chroms() {
@@ -746,9 +745,7 @@ pub fn write_paired_variants_vcf_gz(
             p.normal_vaf
         )?;
     }
-    w.flush()?;
-    let gz = w.into_inner().map_err(|e| e.into_error())?;
-    gz.finish()?;
+    w.finish()?;
     Ok(())
 }
 

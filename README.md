@@ -4,7 +4,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome sequencing (WES) and targeted DNA panel FASTQs.**
 
-**`spurfowl`** is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression) and [**`loris`**](https://github.com/koensci/loris) (RNA-seq genomic profiling). It is built in safe pure Rust (`#![deny(unsafe_code)]`, with `#[allow(unsafe_code)]` scoped strictly to read-only `memmap2::Mmap::map` calls) with strict bitwise determinism (`-t 1 == -t 4 == -t 8 == -t 12`) and `~1.1–1.8 GiB` peak memory footprint on 35–85× human WES (`2.85 GiB` on 175× paired WES).
+**`spurfowl`** is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/koensci/loris) (RNA-seq genomic profiling), and [**`drongo`**](https://github.com/koensci/drongo) (chromatin & 3D-genome profiling), powered by shared `genomics-rs` (`0.1.1`) crates. It enforces `#![forbid(unsafe_code)]` across the entire workspace (zero direct `memmap2`, `statrs`-free), emits tabix-ready SAMv1 BGZF `.vcf.gz`/`.variants.tsv.gz` outputs, guarantees strict bitwise determinism (`-t 1 == -t 4 == -t 8 == -t 12`), and runs in `~1.1–1.8 GiB` peak memory footprint on 35–85× human WES (`2.85 GiB` on 175× paired WES).
 
 <br clear="right" />
 
@@ -47,7 +47,7 @@ cargo build --release
    - Explicit models for FFPE (`C>T`/`G>A`) & 8-oxoG (`G>T`/`C>A`) `F1R2`/`F2R1` orientation bias and Fisher strand bias against per-target 50-bp local REF tile baselines, overdispersion-dampened diploid `GT`/`GQ`/`PL`, calibrated somatic `TLOD`/`NLOD`, left-aligned 1-read matched-normal indel/ITD veto, and zero-FASTA GENCODE `MANE_Select`-prioritized ORF / 3'-shifted `c.` & `p.` HGVS / canonical splice-site / 50-nt EJC NMD annotation.
 6. **Single-Pass Biomarker, CNV & QC Suite + `.sprof` v2 Checkpoints**
    - **Allele-Specific CNV, cnLOH, Purity & Ploidy:** GC + target-length + outlier-clipped PoN PCA denoising, iterative purity-aware 7-state Beta-Binomial Viterbi HMM, matched-normal confirmed het-SNP injection, sex-chromosome/chrM handling, and purity/ploidy-aware focal gene-level amplification/HomDel detection.
-   - **TMB** (somatic modes only; exact unpadded core callable-base denominator; `NA` in germline mode), **MSI** (motif/tract-length stutter baseline + paired TV-distance/chi-square), **Cross-Sample Contamination** (truncation-conditioned VerifyBamID 3-component mixture MLE), **DNA Sex QC** (GRCh38 `chrX`/`chrY` non-PAR), **DepMap/CCLE Cell-Line Authentication & 2-Line Mixture Deconvolution** (log-space Beta-Binomial + HWE-null & discordant-hom gating), **Cohort Sample-Swap Kinship**, and **Distinct-kmer Unmapped Microbial/Viral/Mouse-PDX Screening**.
+   - **TMB** (somatic modes only; exact unpadded core callable-base denominator; `NA` in germline mode), **MSI** (motif/tract-length stutter baseline + exact `chi2_sf` / paired TV-distance), **Cross-Sample Contamination** (truncation-conditioned VerifyBamID 3-component mixture MLE), **DNA Sex QC** (GRCh38 `chrX`/`chrY` non-PAR), **DepMap/CCLE Cell-Line Authentication & 2-Line Mixture Deconvolution** (log-space Beta-Binomial + HWE-null & discordant-hom gating, supporting both `.sann` v1 and Loris `.lann` v1 companion DBs), **Cohort Sample-Swap Kinship**, and **Distinct-kmer Unmapped Microbial/Viral/Mouse-PDX + 17 Built-in PerturbAtlas Engineering/Selection Vector Cassette Screening**.
    - **`.sprof` v2 Checkpoints:** Compact gzipped + CRC32-verified sample profiles with `.sidx`/`.sann`/singleton provenance for reuse in `spurfowl somatic` and `spurfowl cohort-qc`.
 
 ---
@@ -101,15 +101,15 @@ spurfowl cohort-qc -t 8 -x wes.sidx -d wes.sann -s cohort_manifest.tsv -o result
 
 End-to-end synthetic regression/determinism smoke test on a 12 Mb 6-chromosome panel (1,200 exons + 24 98%-identical homologous pseudogene decoys, 279,160 error-free Q40 2×150 paired-end reads = 83.7 Mb sequence, 15% PCR duplicates, 78 planted variants + 10 FFPE C>T artifacts; note this verifies pipeline wiring, throughput scaling, and `-t 1 == -t 8` bitwise determinism rather than real-world accuracy):
 
-| Metric | Internal Baseline (v4) | `v0.1.0` | **`v0.2.0`** |
-|---|---|---|---|
-| `.sidx` build (`12 Mb / 1,200 exons + 24 decoys`) | 0.17 s, 8.47 MB, 46.1 MB | 0.05 s, 8.48 MB, 38.8 MB | **0.15 s**, **6.03 MB** `.sidx` v3, **37.2 MB** footprint |
-| `spurfowl profile -t 1` | 4.74 s (58.9k pairs/s, 17.7 Mb/s) | 1.33 s (209.7k pairs/s, 62.9 Mb/s) | **0.70 s** (**6.77×** vs v4, **400.7k pairs/s**, 120.2 Mb/s), 72.2 MB |
-| `spurfowl profile -t 4` | 1.93 s (144.9k pairs/s, 43.5 Mb/s) | 0.78 s (357.5k pairs/s, 107.3 Mb/s) | **0.22 s** (**8.77×** vs v4, **1.270M pairs/s**, 380.9 Mb/s), 98.7 MB |
-| `spurfowl profile -t 8` | 1.46 s (191.1k pairs/s, 57.3 Mb/s) | 0.68 s (409.0k pairs/s, 122.7 Mb/s) | **0.15 s** (**9.73×** vs v4 / **4.53×** vs `v0.1.0`, **1.863M pairs/s**, **558.9 Mb/s**), 106.6 MB |
-| Bitwise determinism (`-t 1` vs `-t 8` `.variants.vcf.gz`) | 100% bit-for-bit identical | 100% bit-for-bit identical | **100% bit-for-bit identical** |
-| Planted variants (`50` SNVs, `10` MNVs, `15` indels 3–52 bp, `3` 36-bp ITDs) | 78/78 TP, 0 FP | 78/78 TP, 0 FP | **78/78 TP, 0 FP** (`F1 = 1.0000`) |
-| FFPE `C>T` F1R2 artifact rejection (`10/10`) & paralog decoys (`0/24` FP) | 100% / 0 FP | 100% / 0 FP | **100% / 0 FP** |
+| Metric | Internal Baseline (v4) | `v0.1.0` | `v0.2.0` | **`v0.3.0`** |
+|---|---|---|---|---|
+| `.sidx` build (`12 Mb / 1,200 exons + 24 decoys`) | 0.17 s, 8.47 MB, 46.1 MB | 0.05 s, 8.48 MB, 38.8 MB | 0.15 s, 6.03 MB `.sidx` v3, 37.2 MB | **0.05 s**, **6.03 MB** `.sidx` v3, **37.3 MB** footprint |
+| `spurfowl profile -t 1` | 4.74 s (58.9k pairs/s, 17.7 Mb/s) | 1.33 s (209.7k pairs/s, 62.9 Mb/s) | 0.70 s (400.7k pairs/s, 120.2 Mb/s), 72.2 MB | **0.69 s** (**402.7k pairs/s**, 120.8 Mb/s), 77.5 MB |
+| `spurfowl profile -t 4` | 1.93 s (144.9k pairs/s, 43.5 Mb/s) | 0.78 s (357.5k pairs/s, 107.3 Mb/s) | 0.22 s (1.270M pairs/s, 380.9 Mb/s), 98.7 MB | **0.21 s** (**1.318M pairs/s**, 395.4 Mb/s), 102.4 MB |
+| `spurfowl profile -t 8` | 1.46 s (191.1k pairs/s, 57.3 Mb/s) | 0.68 s (409.0k pairs/s, 122.7 Mb/s) | 0.15 s (1.863M pairs/s, 558.9 Mb/s), 106.6 MB | **0.14 s** (**1.976M pairs/s**, **592.7 Mb/s**), 115.6 MB |
+| Bitwise determinism (`-t 1` vs `-t 8` `.variants.vcf.gz`) | 100% bit-for-bit identical | 100% bit-for-bit identical | 100% bit-for-bit identical | **100% bit-for-bit identical** |
+| Planted variants (`50` SNVs, `10` MNVs, `15` indels 3–52 bp, `3` 36-bp ITDs) | 78/78 TP, 0 FP | 78/78 TP, 0 FP | 78/78 TP, 0 FP (`F1 = 1.0000`) | **78/78 TP, 0 FP** (`F1 = 1.0000`) |
+| FFPE `C>T` F1R2 artifact rejection (`10/10`) & paralog decoys (`0/24` FP) | 100% / 0 FP | 100% / 0 FP | 100% / 0 FP | **100% / 0 FP** |
 
 ---
 
@@ -134,8 +134,9 @@ Evaluated with [`benchmarks/eval_giab.py`](benchmarks/eval_giab.py) and [`benchm
 | v4 (+Wave-0 adapter/poly-G/dovetail trim) | Trimmed exact-allele | 99.00% | 97.61% | 98.30% | 93.25% | 90.61% | 91.91% | 98.03% | 98.48% | 264–349 s | 1.70 GB |
 | v5 (`v0.1.0`, pipelined align + coalescent GT) | Trimmed exact-allele | 98.98% | 97.61% | 98.29% | 93.38% | 89.90% | 91.61% | 98.01% | 99.37% | 189.8 s | 1.63 GiB |
 | `v0.1.1` (pre-opt: forward M+I Pair-HMM + `TargetAmbigRuns`) | Trimmed exact-allele | 98.98% | 97.63% | 98.30% | 96.14% | 90.35% | 93.15% | 98.08% | 99.39% | 211.2 s | 1.21 GiB |
-| **`v0.2.0` (NEON Gotoh + NEON pileup + f32 Pair-HMM + `.sidx` v3)** | **Trimmed exact-allele** | **99.00%** | **97.62%** | **98.30%** | **95.77%** | **90.35%** | **92.98%** | **98.08%** | **99.39%** | **48.8 s** *(**4.33×** faster, 382k PE/s, io 0.02 s)* | **1.08 GiB** *(1.83 GiB RSS)* |
-| **`v0.2.0`** | **Local hap-equiv approx (`eval_hap_equiv.py`)\*** | **99.00%** | **97.63%** | **98.30%** | **96.34%** | **90.88%** | **93.53%** | **98.10%** | **99.39%** | **48.8 s** *(**36.8 s** @ `-t 12`, **5.74×**, **507k PE/s**, bit-identical)* | **1.08 GiB** *(1.09 GiB @ `-t 12`)* |
+| `v0.2.0` (NEON Gotoh + NEON pileup + f32 Pair-HMM + `.sidx` v3) | Trimmed exact-allele | 99.00% | 97.62% | 98.30% | 95.77% | 90.35% | 92.98% | 98.08% | 99.39% | 48.8 s *(36.8 s @ `-t 12`)* | 1.08 GiB *(1.83 GiB RSS)* |
+| `v0.2.0` | Local hap-equiv approx (`eval_hap_equiv.py`)\* | 99.00% | 97.63% | 98.30% | 96.34% | 90.88% | 93.53% | 98.10% | 99.39% | 48.8 s *(36.8 s @ `-t 12`)* | 1.08 GiB *(1.09 GiB @ `-t 12`)* |
+| **`v0.3.0` (`genomics-rs 0.1.1`, `#![forbid(unsafe_code)]`, `statrs`-free, SAMv1 BGZF)** | **Trimmed exact-allele** | **99.00%** | **97.62%** | **98.30%** | **95.77%** | **90.35%** | **92.98%** | **98.08%** | **99.39%** | **45.74 s** *(**33.89 s** @ `-t 12`, **550k PE/s**, bit-identical)* | **1.08 GiB** *(1.12 GiB @ `-t 12`)* |
 
 *\*`eval_hap_equiv.py` is a lightweight allele-level local haplotype-equivalence approximation (not full diploid `rtg vcfeval` / `hap.py`).*
 

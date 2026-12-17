@@ -12,8 +12,11 @@ use crate::index::MmapIndex;
 use crate::pileup::{pack_genomic_key, MsiLocusCounts, ProfileResult};
 use crate::sann::{MmapAnn, SannBinding, GNOMAD_FLAG_COMMON_BAF};
 use crate::variants::VariantCall;
+use genomics_core::stats::{chi2_sf, regularized_gamma_q};
+use genomics_qc::sex::{
+    is_grch38_chrx_non_par, is_grch38_chrx_non_par_pos1, GRCH38_CHRY_NON_PAR,
+};
 use rustc_hash::FxHashSet;
-use statrs::distribution::{ChiSquared, ContinuousCDF};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -293,9 +296,7 @@ pub fn compute_msi(
             } else {
                 0.0
             };
-            let p = ChiSquared::new(1.0)
-                .map(|d| 1.0 - d.cdf(chi2))
-                .unwrap_or(1.0);
+            let p = chi2_sf(chi2, 1.0);
             let min_far_frac = (base_far + 0.09).min(0.28);
             let polydisperse_slippage = active_bins >= 3
                 && top3 >= 3
@@ -410,9 +411,7 @@ fn chi_square_two_sample(h1: &[u16; 65], h2: &[u16; 65]) -> f64 {
     if df <= 1 {
         return 1.0;
     }
-    ChiSquared::new((df - 1) as f64)
-        .map(|d| 1.0 - d.cdf(chi2))
-        .unwrap_or(1.0)
+    chi2_sf(chi2, (df - 1) as f64)
 }
 
 /// Cross-sample DNA contamination report (VerifyBamID / ContEst-style MLE).
@@ -546,7 +545,13 @@ pub fn estimate_contamination(
             let mu = n as f64 * pc;
             let sd = (mu * (1.0 - pc)).sqrt().max(1e-6);
             let z = (k_max as f64 + 0.5 - mu) / (sd * std::f64::consts::SQRT_2);
-            return (0.5 * (1.0 + statrs::function::erf::erf(z))).clamp(1e-15, 1.0);
+            let half_erfc_abs = 0.5 * regularized_gamma_q(0.5, z * z);
+            let cdf = if z < 0.0 {
+                half_erfc_abs
+            } else {
+                1.0 - half_erfc_abs
+            };
+            return cdf.clamp(1e-15, 1.0);
         }
         let lp = pc.ln();
         let lq = (1.0 - pc).ln();
@@ -700,15 +705,15 @@ pub fn infer_dna_sex(idx: &MmapIndex, profile: &ProfileResult, variants: &[Varia
         if cname == "chrX" {
             // Exclude PAR1 (<=2.78 Mb) and PAR2 (>=155.7 Mb) on full-length human chrX (GRCh38)
             let in_non_par =
-                c_len <= 10_000_000 || (t.core_start > 2_781_479 && t.core_end < 155_701_383);
+                c_len <= 10_000_000 || is_grch38_chrx_non_par(t.core_start, t.core_end);
             if in_non_par {
                 chrx_bases += bases;
                 chrx_bp += bp;
             }
         } else if cname == "chrY" {
             // Exclude PAR1 (<=2.78 Mb) and PAR2 (>=56.89 Mb) on full-length human chrY (GRCh38)
-            let in_non_par =
-                c_len <= 10_000_000 || (t.core_start > 2_781_479 && t.core_end < 56_887_903);
+            let in_non_par = c_len <= 10_000_000
+                || (t.core_start >= GRCH38_CHRY_NON_PAR.0 && t.core_end <= GRCH38_CHRY_NON_PAR.1);
             if in_non_par {
                 chry_bases += bases;
                 chry_bp += bp;
@@ -731,7 +736,7 @@ pub fn infer_dna_sex(idx: &MmapIndex, profile: &ProfileResult, variants: &[Varia
     let mut chrx_cov = 0usize;
     for (&gkey, &(_, _, c)) in &profile.tracked_sites {
         let (cid, pos) = crate::pileup::unpack_genomic_key(gkey);
-        let non_par_v = !chrx_full || (pos > 2_781_479 && pos < 155_701_383);
+        let non_par_v = !chrx_full || is_grch38_chrx_non_par_pos1(pos);
         if idx.chrom_name(cid) == "chrX" && non_par_v {
             let dp = c.ref_cnt + c.alt_cnt;
             if dp >= 15 {
@@ -747,7 +752,7 @@ pub fn infer_dna_sex(idx: &MmapIndex, profile: &ProfileResult, variants: &[Varia
     }
     if chrx_cov == 0 {
         for v in variants {
-            let non_par_v = !chrx_full || (v.pos > 2_781_479 && v.pos < 155_701_383);
+            let non_par_v = !chrx_full || is_grch38_chrx_non_par_pos1(v.pos);
             if v.chrom == "chrX" && v.is_pass() && v.var_type == "SNV" && v.dp >= 15 && non_par_v {
                 chrx_cov += 1;
                 if v.vaf >= 0.25 && v.vaf <= 0.75 {

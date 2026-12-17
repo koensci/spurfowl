@@ -348,7 +348,7 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
     assert!(coh_sum.contains("sample1\t"), "sample1 must NOT be skipped by manifest parser!");
     assert!(coh_sum.contains("sample2_sprof\t"));
     let kin = std::fs::read_to_string(coh_dir.join("cohort_pairwise_kinship.tsv")).unwrap();
-    assert!(kin.contains("Same_Donor_Confirmed"), "Tumor & Normal in cohort must match kinship: {kin}");
+    assert!(kin.contains("Same_Donor_or_CellLine"), "Tumor & Normal in cohort must match kinship: {kin}");
     assert!(coh_dir.join("cohort_cnv_pon.tsv").exists());
 
     // 9. True multi-chunk (-t 1 vs -t 4, --chunk-size 16) full byte-for-byte VCF & QC determinism!
