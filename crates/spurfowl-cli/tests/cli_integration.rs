@@ -557,3 +557,112 @@ fn test_cli_all_subcommands_stdin_sprof_and_determinism() {
         "Expected Skipped QC fields with --no-qc:\n{noqc_tsv}"
     );
 }
+
+#[test]
+fn test_cli_qc_subcommand_outputs_and_determinism() {
+    let dir = tempdir().unwrap();
+
+    // Synthesize a small paired-end FASTQ pair
+    let seq1 = Rng64::new(99_001).random_dna(150);
+    let seq2 = Rng64::new(99_002).random_dna(150);
+    let r1 = dir.path().join("sample_R1.fq");
+    let r2 = dir.path().join("sample_R2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&r2).unwrap());
+        let s1 = std::str::from_utf8(&seq1).unwrap();
+        let s2 = std::str::from_utf8(&seq2).unwrap();
+        let q = "I".repeat(150);
+        for i in 0..64usize {
+            writeln!(w1, "@READ_{i}/1\n{s1}\n+\n{q}").unwrap();
+            writeln!(w2, "@READ_{i}/2\n{s2}\n+\n{q}").unwrap();
+        }
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    let out_t1 = dir.path().join("qc_t1/SAMP");
+    let out_t4 = dir.path().join("qc_t4/SAMP");
+    for (th, outp) in [("1", &out_t1), ("4", &out_t4)] {
+        let st = Command::new(spurfowl_bin())
+            .args([
+                "-t",
+                th,
+                "qc",
+                "-1",
+                r1.to_str().unwrap(),
+                "-2",
+                r2.to_str().unwrap(),
+                "--max-reads",
+                "1000",
+                "--assay",
+                "dna",
+                "--min-bq",
+                "20",
+                "--sample-name",
+                "TEST_QC",
+                "-o",
+                outp.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "spurfowl qc -t {th} failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+
+    const BGZF_EOF: [u8; 28] = [
+        0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02,
+        0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    for suf in [".qc.tsv", ".fp_sites.tsv.gz", ".fingerprint.tsv", ".microbial.tsv"] {
+        let p1 = dir.path().join(format!("qc_t1/SAMP{suf}"));
+        let p4 = dir.path().join(format!("qc_t4/SAMP{suf}"));
+        assert!(p1.exists(), "missing spurfowl qc output {suf}");
+        if suf.ends_with(".gz") {
+            let raw = std::fs::read(&p1).unwrap();
+            assert!(raw.ends_with(&BGZF_EOF), "{suf} must end with SAMv1 BGZF EOF");
+            assert_eq!(
+                read_gz_to_string(&p1),
+                read_gz_to_string(&p4),
+                "spurfowl qc determinism mismatch on {suf}"
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&p1).unwrap(),
+                std::fs::read_to_string(&p4).unwrap(),
+                "spurfowl qc determinism mismatch on {suf}"
+            );
+        }
+    }
+
+    let qc_tsv = std::fs::read_to_string(dir.path().join("qc_t1/SAMP.qc.tsv")).unwrap();
+    assert!(
+        qc_tsv.starts_with(
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status"
+        ),
+        "Unexpected .qc.tsv header:\n{qc_tsv}"
+    );
+    assert!(qc_tsv.contains("\nTEST_QC\t64\t"), "Expected sample name and 64 pairs:\n{qc_tsv}");
+
+    let fp_txt = read_gz_to_string(&dir.path().join("qc_t1/SAMP.fp_sites.tsv.gz"));
+    assert!(fp_txt.starts_with("Chrom\tPos\tGT\tVAF\tDP\n"), "Unexpected .fp_sites.tsv.gz:\n{fp_txt}");
+
+    // Also verify invalid --assay is rejected
+    let st_bad = Command::new(spurfowl_bin())
+        .args([
+            "qc",
+            "-1",
+            r1.to_str().unwrap(),
+            "--assay",
+            "invalid",
+            "-o",
+            dir.path().join("qc_bad/S").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!st_bad.status.success(), "invalid --assay must fail");
+}

@@ -7,7 +7,7 @@ description: >-
   paired tumor-normal genomic profiling directly from whole-exome sequencing
   (WES) and targeted DNA panel FASTQs with Spurfowl (`spurfowl index`,
   `spurfowl inspect-index`, `spurfowl build-db`, `spurfowl inspect-db`,
-  `spurfowl profile`, `spurfowl compare`, `spurfowl cohort-qc`): calling SNVs,
+  `spurfowl profile`, `spurfowl compare`, `spurfowl qc`, `spurfowl cohort-qc`): calling SNVs,
   MNVs, 1–60+ bp indels, and ITDs with local haplotype realignment and GENCODE
   ORF/HGVS/NMD annotation, computing allele-specific CNV, acquired LOH,
   purity/ploidy, TMB, MSI, VerifyBamID contamination, and chrX/chrY DNA sex QC,
@@ -19,7 +19,7 @@ description: >-
 
 # Spurfowl WES & Targeted DNA Panel Workflow
 
-Spurfowl (`v0.3.1`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `cohort-qc`). Powered by `genomics-rs` (`0.1.2`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES, enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
+Spurfowl (`v0.3.2`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.3`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
 
 ## Scope & Tool Selection
 
@@ -157,7 +157,28 @@ Key `compare` flags: `-x/--index`, `-d/--db`, `--gtf`, `--tumor-name`/`--normal-
 
 ---
 
-## 5. Cross-Assay Cohort QC & CNV PoN (`cohort-qc`)
+## 5. Fast Zero-Index Forensic QC (`qc`)
+
+Runs alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE) for DepMap/CCLE cell-line authentication, VerifyBamID contamination, *Mycoplasma*/viral/17-vector screening, sex QC, and `cohort-qc`-compatible `.fp_sites.tsv.gz`:
+
+```bash
+# Built-in zero-setup panels (no .sidx or .gann required)
+spurfowl qc -t 4 \
+  -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz \
+  --max-reads 5000000 \
+  --assay auto \
+  -o results/SAMPLE_QC
+
+# Zero-temp-disk stdin streaming from sracha
+sracha fastq -t 4 SRR14724472.sra --split interleaved -Z | \
+  spurfowl qc -t 4 -1 - --interleaved -o results/SRR14724472_QC
+```
+
+Key `qc` flags: `-1/--r1`, `-2/--r2`, `--interleaved`, `-d/--db` (optional `.gann`/`.lann`/`.sann` override), `-o/--out`, `--sample-name`, `--max-reads` (`5000000`, `0` = unlimited), `--assay auto|rna|dna` (`auto`), `--min-bq` (`20`), `-t/--threads`.
+
+---
+
+## 6. Cross-Assay Cohort QC & CNV PoN (`cohort-qc`)
 
 ### Mode A: 4-Way Cross-Assay Cohort QC & Sample-Swap Kinship (Zero `-x`/`-d` Needed)
 Ingests directories, sample prefixes, `.fp_sites.tsv.gz`, `.qc.tsv`, or prefix manifests from any combination of **`spurfowl`**, **`loris`**, **`langur`**, and **`drongo`** to aggregate canonical QC metrics and compute pairwise donor kinship and sample-swap flags.
@@ -186,7 +207,7 @@ spurfowl cohort-qc -t 8 \
 
 ---
 
-## 6. Output File Schemas
+## 7. Output File Schemas
 
 | Command | File | Format / Key Columns |
 |---|---|---|
@@ -199,11 +220,12 @@ spurfowl cohort-qc -t 8 \
 | `profile` | `<out>.cnv.{tsv.gz,segments.tsv,focal.tsv}` | Per-target log2 depth/BAF, 7-state Beta-Binomial HMM segments, and gene-level `Focal_Amp` / `Focal_HomDel` calls. |
 | `profile` | `<out>.msi.tsv` & `<out>.tmb.tsv` | Per-locus microsatellite stutter table (`Chrom`, `Pos`, `Motif`, `Ref_BP`, `Spanning_Reads`, `NonRef_Frac`, `P_Value`, `Unstable`) and unpadded-core callable-base TMB summary (`NA` in germline mode). |
 | `compare` | `<out>.somatic.*` | `.somatic.vcf.gz`, `.somatic.variants.tsv.gz` (`Somatic_Class`, `TLOD`, `NLOD`, `Tumor_*`, `Normal_*`, HGVS/NMD), `.somatic.cnv.{tsv.gz,segments.tsv,focal.tsv}`, `.somatic.loh.tsv`, `.somatic.msi.tsv`, `.somatic.tmb.tsv`, `.somatic.qc.tsv`. |
+| `qc` | `<out>.{qc.tsv,fp_sites.tsv.gz,fingerprint.tsv,microbial.tsv}` | Alignment-free zero-index forensic QC outputs matching the unified 2-line `.qc.tsv` and SAMv1 BGZF `.fp_sites.tsv.gz` schemas for direct `cohort-qc` ingestion. |
 | `cohort-qc` | `<out>.cohort_{qc,kinship,swaps,cnv_pon}.tsv` | Merged cohort QC table, all-pairs genotype concordance/kinship matrix, flagged unexpected swaps/matches, and (in `-x` + `-s` mode) target-depth CNV PoN matrix. |
 
 ---
 
-## 7. Verification & Practical Pitfalls
+## 8. Verification & Practical Pitfalls
 
 1. **Chromosome naming consistency:** FASTA, capture BED, and `--gtf` must use matching chromosome naming (e.g., all `chr1` or all `1`). Run `spurfowl inspect-db -d db.gann -x index.sidx --verify-crc` before large runs to catch reference mismatches early (`--force-db` overrides the 1% REF spot-check gate only when intentional).
 2. **Tumor-only TMB requires gnomAD in `-d <.gann>`:** In `--mode germline` or in `--mode somatic` without a gnomAD-populated `.gann` DB, `spurfowl` intentionally reports `TMB = NA` rather than inflating TMB with unsubtracted germline SNPs.

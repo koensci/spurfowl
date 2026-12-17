@@ -25,8 +25,9 @@ use spurfowl_core::compare::{
 use spurfowl_core::dedup::UmiMode;
 use spurfowl_core::fingerprint::{
     compare_genotype_vectors, extract_genotype_vector, fingerprint_dna_sample,
-    fingerprint_dna_sample_builtin, run_cross_assay_cohort_qc, write_fingerprint_tsv,
-    write_kinship_tsv, write_profile_fp_sites_tsv_gz, write_swaps_tsv, SampleGenotypeVector,
+    fingerprint_dna_sample_builtin, run_cross_assay_cohort_qc, run_zero_index_fastq_qc,
+    write_fingerprint_tsv, write_kinship_tsv, write_profile_fp_sites_tsv_gz, write_swaps_tsv,
+    FastqQcConfig, FastqQcInput, QcAssayMode, SampleGenotypeVector,
 };
 use spurfowl_core::index::{build_index_from_files, IndexBuildConfig, MmapIndex};
 use spurfowl_core::microbial::{
@@ -357,6 +358,37 @@ enum Commands {
         /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
         #[arg(long = "force-db", default_value_t = false)]
         force_db: bool,
+    },
+
+    /// Fast, alignment-free, zero-index forensic QC on raw FASTQ/FASTA streams (cell-line auth, contamination, Mycoplasma/viral/vector screen, sex QC, and cohort-qc .fp_sites.tsv.gz).
+    Qc {
+        /// Input R1 (or single-end / interleaved) FASTQ/FASTA file (`.gz`/BGZF or `-` for stdin).
+        #[arg(short = '1', long = "r1", required = true)]
+        r1: PathBuf,
+        /// Optional input R2 FASTQ/FASTA file for paired-end libraries.
+        #[arg(short = '2', long = "r2", conflicts_with = "interleaved")]
+        r2: Option<PathBuf>,
+        /// Treat `-1/--r1` as an interleaved paired-end stream.
+        #[arg(long = "interleaved", default_value_t = false)]
+        interleaved: bool,
+        /// Optional `.gann`/`.lann`/`.sann` companion DB (built-in DepMap + Mycoplasma/viral/vector panels used automatically when omitted).
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Output file prefix (writes `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, `<out>.microbial.tsv`).
+        #[arg(short = 'o', long = "out", required = true)]
+        out: PathBuf,
+        /// Sample name emitted in output tables (defaults to basename of `-o/--out`).
+        #[arg(long = "sample-name")]
+        sample_name: Option<String>,
+        /// Maximum reads (SE) or read pairs (PE/interleaved) to scan (`0` = unlimited).
+        #[arg(long = "max-reads", default_value_t = 5_000_000)]
+        max_reads: usize,
+        /// Assay classification mode (`auto`, `rna`, or `dna`).
+        #[arg(long = "assay", default_value = "auto")]
+        assay: String,
+        /// Minimum Phred base quality at the SNP base position (ignored for FASTA).
+        #[arg(long = "min-bq", default_value_t = 20)]
+        min_bq: u8,
     },
 }
 
@@ -1384,6 +1416,82 @@ fn run() -> Result<()> {
                 gt_vecs.len(),
                 t0.elapsed().as_secs_f64(),
                 out.display()
+            );
+        }
+
+        Commands::Qc {
+            r1,
+            r2,
+            interleaved,
+            db,
+            out,
+            sample_name,
+            max_reads,
+            assay,
+            min_bq,
+        } => {
+            let t0 = Instant::now();
+            let assay_mode = QcAssayMode::parse(&assay).ok_or_else(|| {
+                SpurfowlError::Config(format!(
+                    "invalid --assay {:?} (expected auto, rna, or dna)",
+                    assay
+                ))
+            })?;
+            let sname = sample_name.unwrap_or_else(|| {
+                out.file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("SAMPLE")
+                    .to_owned()
+            });
+            let input = if interleaved {
+                FastqQcInput::Interleaved(r1)
+            } else if let Some(r2_path) = r2 {
+                FastqQcInput::PairedEnd { r1, r2: r2_path }
+            } else {
+                FastqQcInput::SingleEnd(r1)
+            };
+            let threads = cli
+                .threads
+                .unwrap_or_else(rayon::current_num_threads)
+                .max(1);
+            let cfg = FastqQcConfig {
+                sample_name: sname,
+                max_reads,
+                threads,
+                min_bq,
+                assay: assay_mode,
+                ..FastqQcConfig::default()
+            };
+            let ann = match &db {
+                Some(path) => Some(MmapAnn::open(path)?),
+                None => None,
+            };
+            ensure_parent_dir(&out)?;
+            let (report, paths) = run_zero_index_fastq_qc(&input, &cfg, ann.as_ref(), &out)?;
+            let top_match = report
+                .fingerprint
+                .top_matches
+                .first()
+                .map(|m| format!("{} (LOD={:.1})", m.name, m.lod_score))
+                .unwrap_or_else(|| "None".to_owned());
+            eprintln!(
+                "[spurfowl qc] sample={} assay={} scanned={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
+                report.sample_name,
+                report.assay_inferred.as_str(),
+                report.reads_scanned,
+                report.fp_covered_snps,
+                report.fp_mean_dp,
+                report.fingerprint.status.as_str(),
+                top_match,
+                report.fingerprint.ref_free_contam.estimated_alpha,
+                report.contam_status,
+                report.sex.inferred_sex,
+                report.microbial.mycoplasma_status,
+                report.vector_top_hit,
+                report.microbial_top_hit,
+                t0.elapsed().as_secs_f64(),
+                paths.qc_tsv.display(),
             );
         }
     }

@@ -5,6 +5,10 @@ pub use genomics_qc::cohort::{
     discover_cohort_samples, parse_qc_tsv, resolve_canonical_qc_value, run_cohort_qc,
     CohortKinshipRow, CohortQcConfig, CohortQcStats, CohortSampleInput, CANONICAL_QC_COLUMNS,
 };
+pub use genomics_qc::fastq_qc::{
+    scan_fastq_qc, write_fastq_qc_outputs, FastqQcConfig, FastqQcExternalPanels, FastqQcInput,
+    FastqQcOutputPaths, FastqQcReport, QcAssayMode,
+};
 pub use genomics_qc::fingerprint::{
     authenticate_sample, builtin_depmap_panel, compute_cohort_pairwise_kinship,
     compute_cohort_pairwise_kinship_with_min_sites, estimate_verifybamid_contam,
@@ -65,6 +69,12 @@ impl FingerprintPanel for AnnFingerprintPanel<'_> {
             .map(String::as_str)
             .unwrap_or(".");
         (cname, fp.pos)
+    }
+
+    #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        let fp = &self.ann.fp_snps()[snp_idx];
+        Some((fp.ref_base(), fp.alt_base()))
     }
 
     #[inline]
@@ -144,6 +154,11 @@ impl FingerprintPanel for BareChromOwnedFpPanel<'_> {
         } else {
             self.0.snp_chrom_pos(snp_idx)
         }
+    }
+
+    #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        self.0.snp_ref_alt_bases(snp_idx)
     }
 
     #[inline]
@@ -412,6 +427,62 @@ pub fn run_cross_assay_cohort_qc(
         ..CohortQcConfig::default()
     };
     Ok(run_cohort_qc(inputs, out_prefix, &cfg)?)
+}
+
+/// Fast, alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA streams backed by
+/// [`genomics_qc::fastq_qc`], using an optional external `.gann`/`.lann`/`.sann` DB (or the
+/// built-in DepMap + *Mycoplasma*/viral/17-vector panels when omitted).
+///
+/// Emits `<out_prefix>.qc.tsv`, `<out_prefix>.fp_sites.tsv.gz`, `<out_prefix>.fingerprint.tsv`,
+/// and `<out_prefix>.microbial.tsv`.
+pub fn run_zero_index_fastq_qc(
+    input: &FastqQcInput,
+    cfg: &FastqQcConfig,
+    ann: Option<&MmapAnn>,
+    out_prefix: &Path,
+) -> Result<(FastqQcReport, FastqQcOutputPaths)> {
+    use genomics_core::types::MicrobialCategory;
+    use genomics_qc::microbial::{
+        MicrobialPanelView, MicrobialScreenIndex as QcMicrobialScreenIndex, MicrobialTaxonInfo,
+    };
+
+    let fp_adapter = ann
+        .filter(|a| a.has_cell_lines() && !a.fp_snps().is_empty())
+        .map(AnnFingerprintPanel::new);
+
+    let ext_micro = ann
+        .filter(|a| a.has_microbial() && !a.microbial_kmers().is_empty())
+        .map(|a| {
+            let taxa: Vec<MicrobialTaxonInfo> = a
+                .microbial_taxa()
+                .iter()
+                .map(|t| MicrobialTaxonInfo {
+                    name: a.str_of(t.name).to_owned(),
+                    accession: a.str_of(t.accession).to_owned(),
+                    category: MicrobialCategory::from_u32(t.category),
+                    indexed_kmers: t.indexed_kmers,
+                })
+                .collect();
+            let view = MicrobialPanelView {
+                k: a.microbial_k(),
+                stride_shift: a.microbial_stride_shift(),
+                taxa,
+                kmers: a.microbial_kmers(),
+            };
+            QcMicrobialScreenIndex::new(Some(view), |_, _| None)
+        });
+
+    let fp_panel_ref: Option<&dyn FingerprintPanel> =
+        fp_adapter.as_ref().map(|a| a as &dyn FingerprintPanel);
+
+    let panels = FastqQcExternalPanels {
+        fp_panel: fp_panel_ref,
+        microbial_index: ext_micro.as_ref(),
+    };
+
+    let report = scan_fastq_qc(input, cfg, panels)?;
+    let paths = write_fastq_qc_outputs(out_prefix, &report, fp_panel_ref)?;
+    Ok((report, paths))
 }
 
 #[cfg(test)]
