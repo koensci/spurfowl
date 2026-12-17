@@ -1,0 +1,213 @@
+---
+name: spurfowl
+description: >-
+  Use this skill when building padded-target + competitive-decoy DNA indexes
+  (.sidx v3), compiling canonical .gann v1 companion annotation/PoN/fingerprint/
+  microbial databases, or running single-pass, zero-BAM germline, tumor-only, or
+  paired tumor-normal genomic profiling directly from whole-exome sequencing
+  (WES) and targeted DNA panel FASTQs with Spurfowl (`spurfowl index`,
+  `spurfowl inspect-index`, `spurfowl build-db`, `spurfowl inspect-db`,
+  `spurfowl profile`, `spurfowl compare`, `spurfowl cohort-qc`): calling SNVs,
+  MNVs, 1–60+ bp indels, and ITDs with local haplotype realignment and GENCODE
+  ORF/HGVS/NMD annotation, computing allele-specific CNV, acquired LOH,
+  purity/ploidy, TMB, MSI, VerifyBamID contamination, and chrX/chrY DNA sex QC,
+  authenticating DepMap/CCLE cell lines and screening unmapped reads for
+  Mycoplasma, viruses, and 17 PerturbAtlas vector cassettes out of the box, or
+  running 4-way cross-assay cohort sample-swap kinship across spurfowl, loris,
+  langur, and drongo.
+---
+
+# Spurfowl WES & Targeted DNA Panel Workflow
+
+Spurfowl (`v0.3.1`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `cohort-qc`). Powered by `genomics-rs` (`0.1.2`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES, enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
+
+## Scope & Tool Selection
+
+- **Use Spurfowl for:** Bulk short-read Illumina/DNBSEQ WES and targeted hybrid-capture or amplicon DNA panels — germline variant calling (`profile --mode germline`), tumor-only profiling (`profile --mode somatic`), paired tumor-normal somatic profiling (`compare`, from FASTQs or `.sprof` checkpoints), allele-specific CNV/LOH/purity/ploidy, MSI, TMB, built-in DepMap cell-line authentication + microbial/vector screening, and multi-assay cohort kinship (`cohort-qc`).
+- **Use companion suite tools for other assays:**
+  - Bulk RNA-seq splicing, 3'-UTR APA, and DGE → **`langur`**.
+  - Bulk RNA-seq expressed SNVs/indels/ITDs, fusions, WASP ASE/ASTS, and RNA CNVs → **`loris`**.
+  - Bulk ATAC-seq, CUT&RUN/Tag, ChIP-seq, Hi-C/Micro-C, and low-pass WGS → **`drongo`**.
+- **Do not use Spurfowl for:** Uncaptured whole-genome sequencing (WGS) variant calling, long-read (PacBio HiFi / ONT) structural variant calling, or single-cell DNA sequencing.
+
+---
+
+## 1. Build & Inspect a `.sidx` v3 Index (`index`, `inspect-index`)
+
+Spurfowl indexes capture BED intervals (or GENCODE CDS/exons if `--bed` is omitted), symmetrically padded by `--pad 200` bp to cover splice flanks and capture shoulders, together with whole-genome homologous pseudogene/paralog competitive decoys (*PMS2CL*, *PTENP1*, *KRASP1*, *CHEK2*, MHC) for calibrated MAPQ.
+
+```bash
+# Build from a vendor capture BED (recommended when the capture kit BED is known)
+spurfowl index -t 8 \
+  --fasta GRCh38_no_alt.fa \
+  --bed capture_targets.bed \
+  --pad 200 \
+  -o grch38_wes.sidx
+
+# Or build directly from GENCODE GTF CDS/exons when no capture BED is available
+spurfowl index -t 8 \
+  --fasta GRCh38_no_alt.fa \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
+  --pad 200 \
+  -o grch38_gencode_v50.sidx
+
+# Verify index metadata and parallel CRC32 checksums
+spurfowl inspect-index -x grch38_wes.sidx --verify-crc
+```
+
+Key `index` flags: `--fasta` (plain or `.fa.gz`), `--bed` or `--gtf`, `-o/--out`, `--pad` (default `200`), `-k` (default `19`), `-w` (default `8`), `--no-decoys`, `--decoy-pad` (default `250`), `--decoy-min-hits` (default `5`).
+
+---
+
+## 2. Build & Inspect an Optional `.gann` v1 Companion DB (`build-db`, `inspect-db`)
+
+An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`180` SNPs × `1,042` lines) and microbial/vector screen (8 *Mycoplasma*, 6 viruses, 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, custom cell-line panels, or mouse-PDX/custom microbial taxa.
+
+```bash
+spurfowl build-db -t 8 \
+  -x grch38_wes.sidx \
+  --fasta GRCh38_no_alt.fa \
+  --gnomad gnomad.exomes.vcf.gz \
+  --min-gnomad-af 0.0001 \
+  --clinvar clinvar.vcf.gz \
+  --hotspots cancer_hotspots.tsv \
+  --pon panel_of_normals.vcf.gz \
+  --fp-snps fp_snps.tsv \
+  --cell-lines-meta Model.csv \
+  --cellosaurus-synonyms cellosaurus.tsv \
+  --cell-lines-gt depmap_gt.tsv \
+  --microbial-manifest microbial_manifest.tsv \
+  --microbial-stride-shift 3 \
+  -o grch38_wes.gann
+
+# Verify DB format, track counts, CRC32 integrity, and REF-base compatibility against .sidx
+spurfowl inspect-db -d grch38_wes.gann -x grch38_wes.sidx --verify-crc
+```
+
+- `-d/--db` and `inspect-db` accept canonical `.gann v1` as well as legacy `.sann`/`.lann` files.
+- `--fasta` is required when `--microbial-manifest` is supplied (used to subtract human k-mers).
+- Optional masking flags: `--masked-regions <bed>` (0-based half-open) and `--no-builtin-masks` (disables built-in GRCh38 MHC/HLA/Ig/TCR masks).
+
+---
+
+## 3. Single-Sample Profiling (`profile`)
+
+Runs single-pass alignment, automatic Wave-0 adapter/poly-G/dovetail trimming (opt out via `--no-adapter-trim`), deterministic PCR/optical duplicate collapsing (opt out via `--no-dedup`), active-region local `k=31/21` de Bruijn assembly + Pair-HMM realignment, variant/CNV/MSI/TMB/sex/contamination calling, and built-in DepMap + *Mycoplasma*/viral/17-vector QC.
+
+```bash
+# Germline WES with built-in zero-setup forensic QC (no -d required) + GENCODE HGVS/NMD
+spurfowl profile -t 8 \
+  -x grch38_wes.sidx \
+  --gtf gencode.v50.basic.annotation.gtf \
+  --mode germline \
+  -1 sample_R1.fastq.gz -2 sample_R2.fastq.gz \
+  --sample-name SAMPLE01 \
+  -o results/SAMPLE01
+
+# Full annotation (-d .gann), UMI-aware dedup, CNV PoN, and reusable .sprof v2 checkpoint
+spurfowl profile -t 8 \
+  -x grch38_wes.sidx \
+  -d grch38_wes.gann \
+  --gtf gencode.v50.basic.annotation.gtf \
+  --cnv-pon results/cohort.cohort_cnv_pon.tsv \
+  --mode somatic \
+  --umi-mode auto \
+  --keep-singletons \
+  --emit-profile results/TUMOR01.sprof \
+  -1 tumor_R1.fastq.gz -2 tumor_R2.fastq.gz \
+  -o results/TUMOR01
+
+# Zero-temp-disk stdin streaming from sracha or samtools fastq
+sracha fastq -t 8 SRR14724472.sra --split interleaved -Z | \
+  spurfowl profile -t 8 -x grch38_wes.sidx -1 - --interleaved -o results/SRR14724472
+```
+
+Key `profile` flags:
+- **Inputs & checkpointing:** `-x/--index`, `-1/--r1` (plain, `.gz`, comma-separated lanes, or `-`), `-2/--r2`, `--interleaved`, `-o/--out`, `--sample-name`, `--gtf`, `--cnv-pon`, `--emit-profile <path.sprof>`, `--keep-singletons` (recommended when saving a normal `.sprof` for later `compare`).
+- **QC & DB control:** `-d/--db <.gann|.lann|.sann>` (full DB override), `--no-qc` (disable built-in DepMap/microbial QC when `-d` is omitted), `--force-db` (override `>1%` REF spot-check mismatch).
+- **Filtering & tuning:** `--mode germline|somatic` (default `germline`), `--umi-mode none|colon|underscore|tag|auto`, `--min-bq` (`20`), `--min-mapq` (`38` germline / `35` somatic), `--min-dp` (`5` / `10`), `--min-alt` (`2` / `3`), `--min-vaf` (`0.05`), `--max-arena-mb` (`192`).
+
+---
+
+## 4. Paired Tumor-Normal Somatic Profiling (`compare`)
+
+Calls paired somatic SNVs, MNVs, indels, and ITDs with calibrated `TLOD`/`NLOD`, matched-normal Pair-HMM haplotype verification (when raw normal FASTQs are supplied), allele-specific somatic CNV, acquired LOH, purity/ploidy, MSI, TMB, and tumor–normal swap/sex QC.
+
+```bash
+# Raw FASTQ paired somatic run (maximum somatic indel specificity via normal Pair-HMM probing)
+spurfowl compare -t 8 \
+  -x grch38_wes.sidx \
+  -d grch38_wes.gann \
+  --gtf gencode.v50.basic.annotation.gtf \
+  --tumor-name HCC1395 --tumor-r1 T_R1.fastq.gz --tumor-r2 T_R2.fastq.gz \
+  --normal-name HCC1395BL --normal-r1 N_R1.fastq.gz --normal-r2 N_R2.fastq.gz \
+  -o results/HCC1395_somatic
+
+# Rapid re-analysis from saved .sprof v2 checkpoints
+spurfowl compare -t 8 \
+  -x grch38_wes.sidx \
+  -d grch38_wes.gann \
+  --gtf gencode.v50.basic.annotation.gtf \
+  --tumor-profile results/HCC1395.sprof \
+  --normal-profile results/HCC1395BL.sprof \
+  -o results/HCC1395_somatic
+```
+
+Key `compare` flags: `-x/--index`, `-d/--db`, `--gtf`, `--tumor-name`/`--normal-name`, `--tumor-r1`/`--tumor-r2`/`--tumor-interleaved` or `--tumor-profile`, `--normal-r1`/`--normal-r2`/`--normal-interleaved` or `--normal-profile`, `-o/--out`, `--umi-mode`, `--no-dedup`, `--no-adapter-trim`, `--no-qc`, `--force-db`, `--max-arena-mb`, `--min-bq` (`20`), `--min-mapq` (`35`), `--min-dp` (`10`), `--min-alt` (`3`), `--min-vaf` (`0.05`).
+
+---
+
+## 5. Cross-Assay Cohort QC & CNV PoN (`cohort-qc`)
+
+### Mode A: 4-Way Cross-Assay Cohort QC & Sample-Swap Kinship (Zero `-x`/`-d` Needed)
+Ingests directories, sample prefixes, `.fp_sites.tsv.gz`, `.qc.tsv`, or prefix manifests from any combination of **`spurfowl`**, **`loris`**, **`langur`**, and **`drongo`** to aggregate canonical QC metrics and compute pairwise donor kinship and sample-swap flags.
+
+```bash
+spurfowl cohort-qc \
+  -i results/spurfowl_wes results/loris_rna results/langur_rna results/drongo_atac \
+  --kinship-min-dp 10 \
+  --min-shared-sites 15 \
+  -o results/multiomic_cohort
+```
+
+*(Default `--kinship-min-dp` is `5`; raising to `10` with `--min-shared-sites 15` is recommended for stricter high-depth WES/multi-assay swap detection.)*
+
+### Mode B: On-the-Fly WES Batch Profiling + CNV Panel-of-Normals (`-x` + `-s`)
+Given a tab-separated manifest (`sample_name\tr1_path[\tr2_path]`), profiles the batch and builds `<out>.cohort_cnv_pon.tsv` for PCA-denoised tumor-only CNV calling (`--cnv-pon`):
+
+```bash
+spurfowl cohort-qc -t 8 \
+  -x grch38_wes.sidx \
+  -d grch38_wes.gann \
+  -s normals_manifest.tsv \
+  --mode germline \
+  -o results/normals_pon
+```
+
+---
+
+## 6. Output File Schemas
+
+| Command | File | Format / Key Columns |
+|---|---|---|
+| `profile` | `<out>.qc.tsv` | Unified 2-line horizontal TSV starting with the 10 canonical suite columns: `Sample`, `Total_Fragments`, `Mapped_Pct`, `Duplicate_Pct`, `Inferred_Sex`, `Contam_Alpha`, `Contam_Status`, `FP_Status`, `FP_TopMatch`, `Mycoplasma_Status`, followed by WES capture/depth/Fold80/insert/TiTv/TMB/MSI/purity/ploidy/sex/arena telemetry (`Arena_Evicted_Tiles`, `Arena_Dropped_Reads`). |
+| `profile` | `<out>.variants.vcf.gz` | Tabix-ready SAMv1 BGZF VCFv4.2 with diploid `GT:GQ:PL:DP:AD:VAF`, artifact filters, and optional `ANN` HGVS/NMD fields. |
+| `profile` | `<out>.variants.tsv.gz` | SAMv1 BGZF tabular variant report matching VCF calls with strand/F1R2/F2R1/MAPQ/annotation columns. |
+| `profile` | `<out>.fp_sites.tsv.gz` | SAMv1 BGZF cross-assay kinship table (`Chrom`, `Pos`, `GT`, `VAF`, `DP`) with bare canonical chrom names (`1`..`22`, `X`, `Y`). |
+| `profile` | `<out>.fingerprint.tsv` | DepMap/CCLE cell-line authentication, top matches, 2-line mixture deconvolution, and VerifyBamID alpha. |
+| `profile` | `<out>.microbial.tsv` | Unmapped-read screening across *Mycoplasma*, oncogenic/lab viruses, 17 PerturbAtlas vector cassettes, and optional `.gann` PDX/mouse taxa. |
+| `profile` | `<out>.cnv.{tsv.gz,segments.tsv,focal.tsv}` | Per-target log2 depth/BAF, 7-state Beta-Binomial HMM segments, and gene-level `Focal_Amp` / `Focal_HomDel` calls. |
+| `profile` | `<out>.msi.tsv` & `<out>.tmb.tsv` | Per-locus microsatellite stutter table (`Chrom`, `Pos`, `Motif`, `Ref_BP`, `Spanning_Reads`, `NonRef_Frac`, `P_Value`, `Unstable`) and unpadded-core callable-base TMB summary (`NA` in germline mode). |
+| `compare` | `<out>.somatic.*` | `.somatic.vcf.gz`, `.somatic.variants.tsv.gz` (`Somatic_Class`, `TLOD`, `NLOD`, `Tumor_*`, `Normal_*`, HGVS/NMD), `.somatic.cnv.{tsv.gz,segments.tsv,focal.tsv}`, `.somatic.loh.tsv`, `.somatic.msi.tsv`, `.somatic.tmb.tsv`, `.somatic.qc.tsv`. |
+| `cohort-qc` | `<out>.cohort_{qc,kinship,swaps,cnv_pon}.tsv` | Merged cohort QC table, all-pairs genotype concordance/kinship matrix, flagged unexpected swaps/matches, and (in `-x` + `-s` mode) target-depth CNV PoN matrix. |
+
+---
+
+## 7. Verification & Practical Pitfalls
+
+1. **Chromosome naming consistency:** FASTA, capture BED, and `--gtf` must use matching chromosome naming (e.g., all `chr1` or all `1`). Run `spurfowl inspect-db -d db.gann -x index.sidx --verify-crc` before large runs to catch reference mismatches early (`--force-db` overrides the 1% REF spot-check gate only when intentional).
+2. **Tumor-only TMB requires gnomAD in `-d <.gann>`:** In `--mode germline` or in `--mode somatic` without a gnomAD-populated `.gann` DB, `spurfowl` intentionally reports `TMB = NA` rather than inflating TMB with unsubtracted germline SNPs.
+3. **Focal CNV calls require a baseline:** Calling `Focal_Amp` or `Focal_HomDel` requires either a matched normal (`compare`, `>= 10×` mean gene depth) or `--cnv-pon <cohort_cnv_pon.tsv>` from matched-kit normals to prevent capture-efficiency dropouts from looking like deletions.
+4. **Checkpoint `compare --normal-profile` trade-off:** Reusing a normal `.sprof` is fast but has no raw normal reads, so matched-normal Pair-HMM tumor-haplotype re-scoring is skipped (`Normal_Probe_Verified = false`). Use raw normal FASTQs when maximum somatic indel precision matters; if saving normal `.sprof` files for `compare`, always pass `--keep-singletons`.
+5. **Ultra-deep WES (`>150×`) arena ceiling:** Check `Arena_Dropped_Reads` (`.qc.tsv`) or `Tumor_Arena_Dropped` / `Normal_Arena_Dropped` (`.somatic.qc.tsv`). If non-zero on deep exomes or amplicon panels, increase `--max-arena-mb` (default `192`).
+6. **Determinism & BGZF checks:** Changing `-t` produces bit-identical `.variants.vcf.gz` and `.fp_sites.tsv.gz` outputs. Verify compressed outputs with `gzip -t` (or `tabix -p vcf <out>.variants.vcf.gz`) before deleting temporary FASTQs.

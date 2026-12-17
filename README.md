@@ -177,6 +177,19 @@ target/release/examples/wes_bench target/release/spurfowl
 
 ---
 
+## AI Agent Skill
+
+Spurfowl ships a portable Agent Skill at [`.agents/skills/spurfowl/`](.agents/skills/spurfowl/SKILL.md) (CLI workflows, output schemas, and practical defaults) for Claude Code, Codex, Gemini CLI / Antigravity, and Cursor:
+
+```bash
+mkdir -p ~/.agents/skills ~/.claude/skills ~/.gemini/config/skills
+ln -s "$(pwd)/.agents/skills/spurfowl" ~/.agents/skills/spurfowl
+ln -s "$(pwd)/.agents/skills/spurfowl" ~/.claude/skills/spurfowl
+ln -s "$(pwd)/.agents/skills/spurfowl" ~/.gemini/config/skills/spurfowl
+```
+
+---
+
 ## License
 
 MIT License — see [LICENSE](https://github.com/koensci/spurfowl/blob/main/LICENSE).
