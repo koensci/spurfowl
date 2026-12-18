@@ -19,7 +19,7 @@ description: >-
 
 # Spurfowl WES & Targeted DNA Panel Workflow
 
-Spurfowl (`v0.3.2`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.3`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
+Spurfowl (`v0.3.3`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.4`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
 
 ## Scope & Tool Selection
 
