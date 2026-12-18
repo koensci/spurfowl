@@ -19,7 +19,7 @@ description: >-
 
 # Spurfowl WES & Targeted DNA Panel Workflow
 
-Spurfowl (`v0.3.3`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.4`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
+Spurfowl (`v0.3.4`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.5`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
 
 ## Scope & Tool Selection
 
@@ -67,6 +67,7 @@ An external `.gann` DB is **optional** — `spurfowl profile` already embeds a l
 spurfowl build-db -t 8 \
   -x grch38_wes.sidx \
   --fasta GRCh38_no_alt.fa \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
   --gnomad gnomad.exomes.vcf.gz \
   --min-gnomad-af 0.0001 \
   --clinvar clinvar.vcf.gz \
@@ -169,7 +170,7 @@ spurfowl qc -t 4 \
   --assay auto \
   -o results/SAMPLE_QC
 
-# Zero-temp-disk stdin streaming from sracha
+# Zero-temp-disk stdin streaming from sracha (always pass --split interleaved -Z to sracha even for SE; omit --interleaved on spurfowl for SE)
 sracha fastq -t 4 SRR14724472.sra --split interleaved -Z | \
   spurfowl qc -t 4 -1 - --interleaved -o results/SRR14724472_QC
 ```

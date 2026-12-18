@@ -119,6 +119,9 @@ enum Commands {
         /// Optional human reference FASTA (plain or `.gz`) for human k-mer subtraction from microbial panel.
         #[arg(long = "fasta")]
         fasta: Option<PathBuf>,
+        /// Optional human GTF2.2 annotation (plain or `.gtf.gz`) paired with `--fasta` to subtract spliced human exon-exon junction and 1-bp exonic k-mers from the microbial/cross-species panel.
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
         /// Optional gnomAD VCF or TSV (`chrom pos ref alt af_popmax`).
         #[arg(long = "gnomad")]
         gnomad: Option<PathBuf>,
@@ -491,6 +494,7 @@ fn run() -> Result<()> {
             out,
             sidx,
             fasta,
+            gtf,
             gnomad,
             min_gnomad_af,
             rediportal,
@@ -510,6 +514,7 @@ fn run() -> Result<()> {
             let cfg = BuildDbConfig {
                 sidx_path: sidx,
                 fasta_path: fasta,
+                gtf_path: gtf,
                 gnomad_path: gnomad,
                 min_gnomad_af,
                 rediportal_path: rediportal,

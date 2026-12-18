@@ -18,6 +18,7 @@ pub type BuildDbStats = BuildGannStats;
 pub struct BuildDbConfig {
     pub sidx_path: Option<PathBuf>,
     pub fasta_path: Option<PathBuf>,
+    pub gtf_path: Option<PathBuf>,
     pub gnomad_path: Option<PathBuf>,
     pub min_gnomad_af: f32,
     pub common_baf_min_af: f32,
@@ -40,6 +41,7 @@ impl Default for BuildDbConfig {
         Self {
             sidx_path: None,
             fasta_path: None,
+            gtf_path: None,
             gnomad_path: None,
             min_gnomad_af: 1e-4,
             common_baf_min_af: 0.01,
@@ -78,6 +80,7 @@ pub fn build_gann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
 
     let gann_cfg = BuildGannConfig {
         fasta_path: cfg.fasta_path.clone(),
+        gtf_path: cfg.gtf_path.clone(),
         gnomad_path: cfg.gnomad_path.clone(),
         min_gnomad_af: cfg.min_gnomad_af,
         common_baf_min_af: cfg.common_baf_min_af,

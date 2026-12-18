@@ -666,3 +666,114 @@ fn test_cli_qc_subcommand_outputs_and_determinism() {
         .unwrap();
     assert!(!st_bad.status.success(), "invalid --assay must fail");
 }
+
+#[test]
+fn test_cli_build_db_gtf_subtracts_spliced_junction_kmers() {
+    use spurfowl_core::microbial::for_each_sampled_canonical_kmer;
+    use spurfowl_core::sann::{unpack_microbial_kmer, MmapAnn};
+    use std::collections::HashSet;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Human reference with 2 exons separated by a 200 bp intron
+    let human_chr1 = Rng64::new(77_101).random_dna(500);
+    let exon1 = &human_chr1[50..100]; // 1-based 51..=100 (50 bp)
+    let exon2 = &human_chr1[300..350]; // 1-based 301..=350 (50 bp)
+    let mut spliced_tx = Vec::with_capacity(100);
+    spliced_tx.extend_from_slice(exon1);
+    spliced_tx.extend_from_slice(exon2);
+
+    // Distinct mouse-only contig that does not match human genome or transcript
+    let mouse_unique = Rng64::new(77_202).random_dna(80);
+
+    let human_fa = dir.path().join("human.fa");
+    {
+        let mut w = BufWriter::new(File::create(&human_fa).unwrap());
+        writeln!(w, ">chr1\n{}", std::str::from_utf8(&human_chr1).unwrap()).unwrap();
+        w.flush().unwrap();
+    }
+    let human_gtf = dir.path().join("human.gtf");
+    {
+        let mut w = BufWriter::new(File::create(&human_gtf).unwrap());
+        writeln!(w, "chr1\tTEST\texon\t51\t100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";").unwrap();
+        writeln!(w, "chr1\tTEST\texon\t301\t350\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";").unwrap();
+        w.flush().unwrap();
+    }
+    let mouse_fa = dir.path().join("mouse.fa");
+    {
+        let mut w = BufWriter::new(File::create(&mouse_fa).unwrap());
+        writeln!(w, ">spliced_homolog\n{}", std::str::from_utf8(&spliced_tx).unwrap()).unwrap();
+        writeln!(w, ">mouse_unique\n{}", std::str::from_utf8(&mouse_unique).unwrap()).unwrap();
+        w.flush().unwrap();
+    }
+    let manifest = dir.path().join("microbial.tsv");
+    {
+        let mut w = BufWriter::new(File::create(&manifest).unwrap());
+        writeln!(w, "Name\tCategory\tAccession\tFasta_Path").unwrap();
+        writeln!(w, "Mus_musculus\tCrossSpecies\tGRCm39\t{}", mouse_fa.display()).unwrap();
+        w.flush().unwrap();
+    }
+
+    // 2. Run `spurfowl build-db` WITHOUT --gtf and WITH --gtf (stride-shift 0 => keep all 25-mers)
+    let db_no_gtf = dir.path().join("no_gtf.gann");
+    let st_no = Command::new(spurfowl_bin())
+        .args([
+            "-t", "2", "build-db",
+            "--fasta", human_fa.to_str().unwrap(),
+            "--microbial-manifest", manifest.to_str().unwrap(),
+            "--microbial-stride-shift", "0",
+            "-o", db_no_gtf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_no.status.success(), "build-db without --gtf failed: {}", String::from_utf8_lossy(&st_no.stderr));
+
+    let db_with_gtf = dir.path().join("with_gtf.gann");
+    let st_gtf = Command::new(spurfowl_bin())
+        .args([
+            "-t", "2", "build-db",
+            "--fasta", human_fa.to_str().unwrap(),
+            "--gtf", human_gtf.to_str().unwrap(),
+            "--microbial-manifest", manifest.to_str().unwrap(),
+            "--microbial-stride-shift", "0",
+            "-o", db_with_gtf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(st_gtf.status.success(), "build-db with --gtf failed: {}", String::from_utf8_lossy(&st_gtf.stderr));
+
+    let ann_no = MmapAnn::open(&db_no_gtf).unwrap();
+    let ann_gtf = MmapAnn::open(&db_with_gtf).unwrap();
+
+    let kmers_no: HashSet<u64> = ann_no
+        .microbial_kmers()
+        .iter()
+        .map(|&e| unpack_microbial_kmer(e))
+        .collect();
+    let kmers_gtf: HashSet<u64> = ann_gtf
+        .microbial_kmers()
+        .iter()
+        .map(|&e| unpack_microbial_kmer(e))
+        .collect();
+
+    // Collect the exact 24 exon-exon junction-spanning 25-mers (indices 26..74 of spliced_tx)
+    let mut junction_kmers = Vec::new();
+    for_each_sampled_canonical_kmer(&spliced_tx[26..74], 25, 0, |k| junction_kmers.push(k));
+    assert_eq!(junction_kmers.len(), 24);
+
+    let junc_in_no = junction_kmers.iter().filter(|k| kmers_no.contains(k)).count();
+    let junc_in_gtf = junction_kmers.iter().filter(|k| kmers_gtf.contains(k)).count();
+    assert!(
+        junc_in_no > 0,
+        "without --gtf, spliced exon-exon junction k-mers should remain in mouse DB (got 0)"
+    );
+    assert_eq!(
+        junc_in_gtf, 0,
+        "with --gtf, ALL spliced human exon-exon junction k-mers must be subtracted (remaining={junc_in_gtf})"
+    );
+    assert!(
+        !kmers_gtf.is_empty(),
+        "with --gtf, unique mouse-only k-mers must still be retained"
+    );
+    assert!(kmers_no.len() > kmers_gtf.len());
+}
