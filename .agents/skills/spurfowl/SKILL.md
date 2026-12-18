@@ -10,7 +10,7 @@ description: >-
   `spurfowl profile`, `spurfowl compare`, `spurfowl qc`, `spurfowl cohort-qc`): calling SNVs,
   MNVs, 1–60+ bp indels, and ITDs with local haplotype realignment and GENCODE
   ORF/HGVS/NMD annotation, computing allele-specific CNV, acquired LOH,
-  purity/ploidy, TMB, MSI, VerifyBamID contamination, and chrX/chrY DNA sex QC,
+  purity/ploidy, TMB, MSI, reference-free contamination estimation, and chrX/chrY DNA sex QC,
   authenticating DepMap/CCLE cell lines and screening unmapped reads for
   Mycoplasma, viruses, and 17 PerturbAtlas vector cassettes out of the box, or
   running 4-way cross-assay cohort sample-swap kinship across spurfowl, loris,
@@ -160,7 +160,7 @@ Key `compare` flags: `-x/--index`, `-d/--db`, `--gtf`, `--tumor-name`/`--normal-
 
 ## 5. Fast Zero-Index Forensic QC (`qc`)
 
-Runs alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE) for DepMap/CCLE cell-line authentication, VerifyBamID contamination, *Mycoplasma*/viral/17-vector screening, sex QC, and `cohort-qc`-compatible `.fp_sites.tsv.gz`:
+Runs alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE) for DepMap/CCLE cell-line authentication, reference-free contamination estimation, *Mycoplasma*/viral/17-vector screening, sex QC, and `cohort-qc`-compatible `.fp_sites.tsv.gz`:
 
 ```bash
 # Built-in zero-setup panels (no .sidx or .gann required)
@@ -216,7 +216,7 @@ spurfowl cohort-qc -t 8 \
 | `profile` | `<out>.variants.vcf.gz` | Tabix-ready SAMv1 BGZF VCFv4.2 with diploid `GT:GQ:PL:DP:AD:VAF`, artifact filters, and optional `ANN` HGVS/NMD fields. |
 | `profile` | `<out>.variants.tsv.gz` | SAMv1 BGZF tabular variant report matching VCF calls with strand/F1R2/F2R1/MAPQ/annotation columns. |
 | `profile` | `<out>.fp_sites.tsv.gz` | SAMv1 BGZF cross-assay kinship table (`Chrom`, `Pos`, `GT`, `VAF`, `DP`) with bare canonical chrom names (`1`..`22`, `X`, `Y`). |
-| `profile` | `<out>.fingerprint.tsv` | DepMap/CCLE cell-line authentication, top matches, 2-line mixture deconvolution, and VerifyBamID alpha. |
+| `profile` | `<out>.fingerprint.tsv` | DepMap/CCLE cell-line authentication, top matches, 2-line mixture deconvolution, and reference-free contamination `Contam_Alpha`. |
 | `profile` | `<out>.microbial.tsv` | Unmapped-read screening across *Mycoplasma*, oncogenic/lab viruses, 17 PerturbAtlas vector cassettes, and optional `.gann` PDX/mouse taxa. |
 | `profile` | `<out>.cnv.{tsv.gz,segments.tsv,focal.tsv}` | Per-target log2 depth/BAF, 7-state Beta-Binomial HMM segments, and gene-level `Focal_Amp` / `Focal_HomDel` calls. |
 | `profile` | `<out>.msi.tsv` & `<out>.tmb.tsv` | Per-locus microsatellite stutter table (`Chrom`, `Pos`, `Motif`, `Ref_BP`, `Spanning_Reads`, `NonRef_Frac`, `P_Value`, `Unstable`) and unpadded-core callable-base TMB summary (`NA` in germline mode). |

@@ -3,8 +3,9 @@
 //! - **MSI** (MSIsensor-pro style repeat-length instability across `.sidx` microsatellite loci)
 //! - **DNA Capture QC** (on-target %, mean/median target depth, %≥10×/20×/50×/100×, fold-80 base
 //!   penalty, duplicate %, insert size mean/median/SD, AT/GC dropout, Ti/Tv)
-//! - **Cross-Sample Contamination** (VerifyBamID / ContEst-style MLE over common population SNPs
-//!   with reference-free fallback)
+//! - **Cross-Sample Contamination** (native pure-Rust reference-free contamination MLE over common
+//!   population SNPs, analogous to the sequence-only likelihood model of VerifyBamID/ContEst with no
+//!   BAM or external dependency, with homozygous minor-allele fallback)
 //! - **DNA Sex QC** (`chrX`/`chrY` target depth ratios + non-PAR `chrX` het-SNP rate)
 
 use crate::error::{Result, SpurfowlError};
@@ -414,7 +415,7 @@ fn chi_square_two_sample(h1: &[u16; 65], h2: &[u16; 65]) -> f64 {
     chi2_sf(chi2, (df - 1) as f64)
 }
 
-/// Cross-sample DNA contamination report (VerifyBamID / ContEst-style MLE).
+/// Cross-sample DNA contamination report (native pure-Rust reference-free contamination MLE).
 #[derive(Clone, Debug, Default)]
 pub struct ContaminationReport {
     pub estimated_alpha: f64,
@@ -425,8 +426,10 @@ pub struct ContaminationReport {
 }
 
 /// Estimate cross-sample human DNA contamination fraction `alpha in [0.0, 0.30]`.
-/// Uses population allele frequencies (`GnomadSnps`) when `.sann` is provided (VerifyBamID/ContEst
-/// MLE), falling back to homozygous minor-allele excess when `.sann` is absent.
+/// Uses population allele frequencies (`GnomadSnps`) when `.gann`/`.sann` is provided (native
+/// pure-Rust reference-free contamination MLE, analogous to the sequence-only likelihood model of
+/// VerifyBamID/ContEst, with no BAM or external dependency), falling back to homozygous minor-allele
+/// excess when absent.
 pub fn estimate_contamination(
     profile: &ProfileResult,
     ann: Option<&MmapAnn>,
@@ -491,7 +494,7 @@ pub fn estimate_contamination(
     }
 
     let method = if !obs_sites.is_empty() {
-        "VerifyBamID_Population_MLE"
+        "RefFree_Population_MLE"
     } else {
         // Sort keys before iterating so float summation order is 100% invariant between live & .sprof!
         let mut keys: Vec<u64> = profile.tracked_sites.keys().copied().collect();
@@ -619,7 +622,7 @@ pub fn estimate_contamination(
         })
         .collect();
 
-    // Truncation-conditioned VerifyBamID 3-component contaminant genotype mixture MLE over
+    // Truncation-conditioned 3-component contaminant genotype mixture MLE over
     // alpha in [0.000 .. 0.300] (step 0.002) with a 2% uniform LOH/outlier floor so:
     //  - 15-30% cross-contamination does NOT suffer downward truncation collapse, AND
     //  - rare LOH-shifted tumor het SNPs near 0.15-0.25 do NOT inflate clean samples!

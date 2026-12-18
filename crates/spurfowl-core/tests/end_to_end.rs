@@ -1089,7 +1089,7 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
     assert_eq!(c2_state, CnvState::HemDel, "40%-purity chr2 HemDel must be called HemDel");
     assert_eq!(c3_state, CnvState::CnLoh, "40%-purity chr3 cnLOH must be called cnLOH");
 
-    // 2. VerifyBamID 3-component contamination MLE + 2-line cell-line cross-contamination + distinct-kmer microbial test
+    // 2. Reference-free 3-component contamination MLE + 2-line cell-line cross-contamination + distinct-kmer microbial test
     let gnomad_tsv = dir.path().join("gnomad.tsv");
     let fp_tsv = dir.path().join("fp.tsv");
     let cl_meta = dir.path().join("meta.tsv");
@@ -1166,7 +1166,7 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
     let ann = MmapAnn::open(&sann_path).unwrap();
     let binding = bind_sann_to_sidx(&ann, &idx);
 
-    // 2a. VerifyBamID 3-component MLE on 5% contamination across 72 homozygous REF SNPs (f=0.40):
+    // 2a. Reference-free 3-component contamination MLE on 5% contamination across 72 homozygous REF SNPs (f=0.40):
     //     HWE breakdown of contaminant at f=0.40: 36% hom-ref (0 alt), 48% het (2.5% alt -> 3/100), 16% hom-alt (5% alt -> 5/100)!
     let mut contam_tracked = FxHashMap::default();
     for (si, s) in ann.gnomad_snps().iter().enumerate() {
@@ -1190,7 +1190,7 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
     let crep = estimate_contamination(&contam_prof, Some(&ann), Some(&binding));
     assert!(
         (0.038..=0.068).contains(&crep.estimated_alpha),
-        "VerifyBamID 3-component MLE should recover ~5% contamination, got {:?}",
+        "Reference-free 3-component contamination MLE should recover ~5% contamination, got {:?}",
         crep
     );
 
@@ -1286,7 +1286,7 @@ fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_micr
     let crep20 = estimate_contamination(&contam20_prof, Some(&ann), Some(&binding));
     assert!(
         (0.15..=0.25).contains(&crep20.estimated_alpha),
-        "Truncation-conditioned VerifyBamID MLE must recover ~20% contamination, got {:?}",
+        "Truncation-conditioned reference-free contamination MLE must recover ~20% contamination, got {:?}",
         crep20
     );
 
