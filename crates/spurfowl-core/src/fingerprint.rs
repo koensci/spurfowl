@@ -227,7 +227,7 @@ pub fn fingerprint_dna_sample(
 }
 
 /// Authenticate a profiled DNA sample against the embedded built-in GRCh38 DepMap/CCLE panel
-/// (`180` FP SNPs × `1,042` cell lines) via `genomics_qc::fingerprint::builtin_depmap_panel()`.
+/// (`180` FP SNPs × `1,057` cell lines) via `genomics_qc::fingerprint::builtin_depmap_panel()`.
 pub fn fingerprint_dna_sample_builtin(
     profile: &ProfileResult,
     min_dp: u32,

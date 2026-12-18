@@ -248,7 +248,7 @@ pub struct ProfileConfig {
     pub forced_haplotypes: Vec<TumorHaplotypeProbe>,
     /// Hard ceiling on total active-region byte-arena RAM (default `MAX_GLOBAL_ARENA_BYTES` = 192 MiB).
     pub max_arena_bytes: usize,
-    /// Enable lazy-loaded built-in DepMap (180 FP SNPs × 1,042 cell lines) + 8 *Mycoplasma* +
+    /// Enable lazy-loaded built-in DepMap (180 FP SNPs × 1,057 cell lines) + 8 *Mycoplasma* +
     /// 6 viruses + 17 PerturbAtlas vector cassettes QC when no external `-d` DB is supplied (default `true`).
     pub enable_builtin_qc: bool,
     pub chunk_size: usize,

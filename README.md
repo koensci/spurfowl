@@ -9,7 +9,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from whole-exome (WES) and targeted DNA panel FASTQs.**
 
-`spurfowl` (`v0.3.4`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/koensci/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/koensci/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.1.5`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 12`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.8 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
+`spurfowl` (`v0.3.5`) is part of a pure-Rust genomics suite alongside [**`langur`**](https://github.com/koensci/langur) (RNA splicing/APA/expression), [**`loris`**](https://github.com/koensci/loris) (RNA-seq profiling), and [**`drongo`**](https://github.com/koensci/drongo) (chromatin & 3D-genome profiling), sharing `genomics-rs` (`0.1.6`) and the unified `.gann v1` companion database format. It enforces `#![forbid(unsafe_code)]`, guarantees bitwise determinism across thread counts (`-t 1 == -t 12`), writes tabix-ready SAMv1 BGZF outputs, and runs in `~1.1–1.8 GiB` peak memory on 55–85× human WES (`2.85 GiB` on 175× paired WES).
 
 <br clear="right" />
 
@@ -22,7 +22,7 @@
 - **Deterministic deduplication & local haplotype realignment:** Collapses PCR and optical duplicates in a single streaming pass, then performs local `k=31/21` de Bruijn assembly and fragment-level Pair-HMM scoring in active tiles to call SNVs, MNVs, 1–60+ bp indels, and ITDs.
 - **DNA-specific variant modeling & annotation:** Models FFPE (`C>T`/`G>A`) and 8-oxoG (`G>T`/`C>A`) orientation bias, strand bias, diploid genotypes, somatic TLOD/NLOD, and optional zero-FASTA GENCODE `MANE_Select` ORF, `c.`/`p.` HGVS, canonical splice, and 50-nt EJC NMD annotation (`--gtf`).
 - **CNV, biomarkers, and `.sprof` checkpoints:** Calls allele-specific CNV, acquired LOH, purity/ploidy, focal amplifications and homozygous deletions, somatic TMB, MSI, VerifyBamID contamination, and chrX/chrY DNA sex QC. Optional `.sprof` checkpoints allow rapid `compare` re-analysis.
-- **Zero-setup forensic QC & 4-way cohort kinship:** Runs embedded GRCh38 DepMap/CCLE authentication (`180` FP SNPs × `1,042` cell lines) plus 8 *Mycoplasma* species, 6 lab/oncogenic viruses, and 17 PerturbAtlas vector cassettes out of the box (pass `-d <.gann>` for full gnomAD/ClinVar/PoN/PDX-mouse annotation, or `--no-qc` to skip). Use `spurfowl qc` for standalone alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE), and `cohort-qc` for cross-assay kinship across `spurfowl`, `loris`, `langur`, and `drongo`.
+- **Zero-setup forensic QC & 4-way cohort kinship:** Runs embedded GRCh38 DepMap/CCLE authentication (`180` FP SNPs × `1,057` cell lines, incl. HeLa, HEK293T, GM12878) plus 8 *Mycoplasma* species, 6 lab/oncogenic viruses, and 17 PerturbAtlas vector cassettes out of the box (pass `-d <.gann>` for full gnomAD/ClinVar/PoN/PDX-mouse annotation, or `--no-qc` to skip). Use `spurfowl qc` for standalone alignment-free, zero-index forensic QC directly on raw FASTQ/FASTA/stdin streams (`~2.4 s` / `~28 MB` RSS on 5M PE), and `cohort-qc` for cross-assay kinship across `spurfowl`, `loris`, `langur`, and `drongo`.
 
 ---
 

@@ -19,7 +19,7 @@ description: >-
 
 # Spurfowl WES & Targeted DNA Panel Workflow
 
-Spurfowl (`v0.3.4`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.5`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
+Spurfowl (`v0.3.5`) is a pure-Rust (`#![forbid(unsafe_code)]`), deterministic, zero-BAM genomic profiler for whole-exome sequencing (WES) and targeted DNA panel FASTQs (`index`, `inspect-index`, `build-db`, `inspect-db`, `profile`, `compare`, `qc`, `cohort-qc`). Powered by `genomics-rs` (`0.1.6`) and the shared `.gann v1` database format, it streams directly from plain/gzipped FASTQs or `sracha`/`samtools fastq` stdin pipes in `~1.1–1.8 GiB` peak RAM on 55–85× human WES (or `~2.4 s` / `~28 MB` RSS on 5M PE with zero-index `spurfowl qc`), enforces strict bitwise determinism across thread counts (`-t 1 == -t 4 == -t 8 == -t 12`), emits tabix-ready SAMv1 BGZF outputs, and runs built-in zero-setup DepMap + *Mycoplasma*/viral/17-vector forensic QC by default.
 
 ## Scope & Tool Selection
 
@@ -61,7 +61,7 @@ Key `index` flags: `--fasta` (plain or `.fa.gz`), `--bed` or `--gtf`, `-o/--out`
 
 ## 2. Build & Inspect an Optional `.gann` v1 Companion DB (`build-db`, `inspect-db`)
 
-An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`180` SNPs × `1,042` lines) and microbial/vector screen (8 *Mycoplasma*, 6 viruses, 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, custom cell-line panels, or mouse-PDX/custom microbial taxa.
+An external `.gann` DB is **optional** — `spurfowl profile` already embeds a lazy-loaded GRCh38 DepMap/CCLE fingerprint panel (`180` SNPs × `1,057` lines, incl. HeLa, HEK293T, GM12878) and microbial/vector screen (8 *Mycoplasma*, 6 viruses, 17 PerturbAtlas cassettes). Build a `.gann v1` DB when you want gnomAD germline filtering (required for tumor-only TMB), ClinVar/CancerHotspots tiering, Panel-of-Normals blacklisting, custom cell-line panels, or mouse-PDX/custom microbial taxa.
 
 ```bash
 spurfowl build-db -t 8 \
