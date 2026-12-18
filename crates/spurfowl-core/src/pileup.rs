@@ -2208,7 +2208,7 @@ fn accumulate_single_into_pileup(
 
         let ref_b = merge_ref_buf[(local_pos - span_start) as usize];
         if base != ref_b && base != b'N' && ref_b != b'N' {
-            if dist_end >= 8 {
+            if dist_end >= 4 {
                 mm_positions.push(local_pos);
             }
             let alt_2b = base_to_2bit(base);
@@ -2573,8 +2573,13 @@ fn accumulate_paired_into_pileup(
                     3u8,
                 ))
             } else {
+                // Overlapping R1/R2 disagreement: if BOTH mates carry high quality (>= min_bq)
+                // yet disagree on the base, discard the discordant overlap completely. Only
+                // salvage the higher-BQ mate when the discordant mate is genuinely low-quality
+                // (< min_bq) AND the quality margin is large (>= max(min_overlap_diff_q, 15)).
+                let min_q = x1.3.min(x2.3);
                 let diff = x1.3.abs_diff(x2.3);
-                if diff >= cfg.min_overlap_diff_q {
+                if min_q < cfg.min_bq && diff >= cfg.min_overlap_diff_q.max(15) {
                     if x1.3 > x2.3 {
                         Some((x1.0, x1.1, x1.2, diff, x1.4, r1.is_rc, r1_clipped, 1u8))
                     } else {
@@ -2603,7 +2608,7 @@ fn accumulate_paired_into_pileup(
 
         let ref_b = merge_ref_buf[(local_pos - u_s) as usize];
         if base != ref_b && base != b'N' && ref_b != b'N' {
-            if dist_end >= 8 {
+            if dist_end >= 4 {
                 if (src_mask & 1) != 0 {
                     mm1.push(local_pos);
                 }

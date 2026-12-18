@@ -238,11 +238,11 @@ enum Commands {
         /// Minimum ALT read count (default: `2` germline, `3` somatic).
         #[arg(long = "min-alt")]
         min_alt: Option<u32>,
-        /// Minimum VAF (default `0.05`).
-        #[arg(long = "min-vaf", default_value_t = 0.05)]
+        /// Minimum VAF (default `0.03` somatic; germline floors at `0.15`).
+        #[arg(long = "min-vaf", default_value_t = 0.03)]
         min_vaf: f64,
-        /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
-        #[arg(long = "max-arena-mb", default_value_t = 192)]
+        /// Hard ceiling on active-region byte-arena RAM in MiB (default `1024`).
+        #[arg(long = "max-arena-mb", default_value_t = 1024)]
         max_arena_mb: usize,
         /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
         #[arg(long = "force-db", default_value_t = false)]
@@ -301,10 +301,10 @@ enum Commands {
         min_dp: u32,
         #[arg(long = "min-alt", default_value_t = 3)]
         min_alt: u32,
-        #[arg(long = "min-vaf", default_value_t = 0.05)]
+        #[arg(long = "min-vaf", default_value_t = 0.03)]
         min_vaf: f64,
-        /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
-        #[arg(long = "max-arena-mb", default_value_t = 192)]
+        /// Hard ceiling on active-region byte-arena RAM in MiB (default `1024`).
+        #[arg(long = "max-arena-mb", default_value_t = 1024)]
         max_arena_mb: usize,
         /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
         #[arg(long = "force-db", default_value_t = false)]
@@ -355,8 +355,8 @@ enum Commands {
         /// Disable automatic Wave-0 3'-adapter, 2-color poly-G, and PE dovetail trimming (enabled by default).
         #[arg(long = "no-adapter-trim", default_value_t = false)]
         no_adapter_trim: bool,
-        /// Hard ceiling on active-region byte-arena RAM in MiB (default `192`).
-        #[arg(long = "max-arena-mb", default_value_t = 192)]
+        /// Hard ceiling on active-region byte-arena RAM in MiB (default `1024`).
+        #[arg(long = "max-arena-mb", default_value_t = 1024)]
         max_arena_mb: usize,
         /// Allow loading a companion DB even if REF-base spot-check mismatches exceed 1%.
         #[arg(long = "force-db", default_value_t = false)]
@@ -534,10 +534,11 @@ fn run() -> Result<()> {
             ensure_parent_dir(&out)?;
             let stats = build_gann_from_files(&out, &cfg)?;
             eprintln!(
-                "[spurfowl build-db] Built {} (.gann v1) in {:.2}s | gnomad={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} microbial_taxa={} kmers={}",
+                "[spurfowl build-db] Built {} (.gann v1) in {:.2}s | gnomad={} gnomad_indels={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} microbial_taxa={} kmers={}",
                 out.display(),
                 t0.elapsed().as_secs_f64(),
                 stats.num_gnomad_snps,
+                stats.num_gnomad_indels,
                 stats.num_redi_sites,
                 stats.num_hotspots,
                 stats.num_pon_sites,
@@ -566,6 +567,7 @@ fn run() -> Result<()> {
             );
             println!("  Chroms:          {}", h.num_chroms);
             println!("  gnomAD SNPs:     {}", h.num_gnomad_snps);
+            println!("  gnomAD Indels:   {}", ann.summary().num_gnomad_indels);
             println!("  REDIportal:      {}", ann.redi_sites().len());
             println!("  Hotspots:        {}", h.num_hotspots);
             println!("  PoN Sites:       {}", h.num_pon_sites);

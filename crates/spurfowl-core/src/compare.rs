@@ -60,7 +60,7 @@ impl Default for PairedSomaticConfig {
             min_normal_dp: 10,
             max_normal_alt: 1,
             max_normal_vaf: 0.02,
-            min_tlod: 6.5,
+            min_tlod: 5.0,
             min_nlod: 2.0,
             max_fisher_p: 0.02,
         }
@@ -182,7 +182,7 @@ pub fn run_paired_somatic(
             tumor_pass_for_sex.push(vc.clone());
         }
         let normal_dp = normal.depth_at(idx, vc.chrom_id, vc.pos);
-        let normal_alt = if vc.var_type == "SNV" && vc.alt_allele.len() == 1 {
+        let (normal_alt, normal_exact_assembled) = if vc.var_type == "SNV" && vc.alt_allele.len() == 1 {
             let a2b = base_to_2bit(vc.alt_allele.as_bytes()[0]);
             let pileup_alt = if a2b < 4 {
                 normal
@@ -202,7 +202,7 @@ pub fn run_paired_somatic(
                 ))
                 .copied()
                 .unwrap_or(0);
-            pileup_alt.max(asm_alt)
+            (pileup_alt.max(asm_alt), asm_alt)
         } else {
             let exact_assembled = normal_assembled
                 .get(&(
@@ -276,7 +276,7 @@ pub fn run_paired_somatic(
                     }
                 }
             }
-            exact_assembled.max(hint_alt)
+            (exact_assembled.max(hint_alt), exact_assembled)
         };
         let normal_dp_eff = normal_dp.max(normal_alt);
         let normal_ref = normal_dp_eff.saturating_sub(normal_alt);
@@ -297,17 +297,61 @@ pub fn run_paired_somatic(
 
         let is_hotspot = vc.hotspot_label != ".";
         let is_indel_like = vc.var_type == "INS" || vc.var_type == "DEL" || vc.var_type == "DELINS";
+        let indel_len = vc.ref_allele.len().abs_diff(vc.alt_allele.len());
+        // Indels >=22 bp approach/exceed Gotoh KS_BAND=24 and align via soft-clipping, which
+        // reduces linear `as1/max_possible` MAPQ even at unique (`as2==0`) loci.
+        let is_large_indel = is_indel_like && indel_len >= 22;
+        let is_1bp_indel = is_indel_like && indel_len == 1;
+        // Rate- and depth-aware matched-normal indel evidence gate:
+        // - Always veto if the matched normal Pair-HMM-assembled the exact indel allele, OR has
+        //   >=2 normal indel reads (unless rescued by high-VAF deep-WES index-hopping below), OR
+        //   has elevated normal VAF (>1.5%) / shallow normal depth (<80x with tumor VAF < 0.35).
+        // - On deep normals (>=80x), tolerate 1 stray ±8 bp CIGAR hint read (<=1.5% normal VAF)
+        //   when the tumor has strong Pair-HMM indel support (alt >= 5, TLOD >= 8.0, >=5x VAF
+        //   enrichment, Fisher p <= 0.025) instead of blindly vetoing genuine somatic indels!
+        let deep_stray_hint_ok = normal_dp_eff >= 80
+            && normal_alt == 1
+            && normal_exact_assembled == 0
+            && normal_vaf <= 0.015
+            && vc.alt_cnt >= 5
+            && tlod >= 8.0
+            && vc.vaf >= 5.0 * normal_vaf
+            && fisher_p <= 0.025;
+        let large_indel_orient_artifact = is_large_indel
+            && !is_hotspot
+            && vc.alt_cnt >= 5
+            && (vc.alt_f1r2.min(vc.alt_f2r1) == 0
+                || (vc.alt_f1r2 + vc.alt_f2r1).saturating_mul(2) < vc.alt_cnt);
         let low_somatic_ev = tlod < cfg.min_tlod
-            || (normal_alt > 0 && fisher_p > cfg.max_fisher_p)
-            || (!is_hotspot && vc.mean_mapq < 48.0 && (tlod < 10.0 || is_indel_like))
-            || (!is_hotspot && vc.alt_cnt <= 3 && (tlod < 7.5 || vc.mean_mapq < 50.0))
-            || (!is_hotspot && is_indel_like && (vc.alt_cnt < 4 || tlod < cfg.min_tlod));
-
-        // Calibrated TLOD + NLOD + normal_alt/normal_vaf gating (avoids over-strict fisher_p
-        // killing 8-10% VAF somatic variants at 60-100x tumor / 30x normal when normal_alt == 0!).
-        // For non-hotspot somatic indels, exact normal indel support (`normal_alt >= 1` when
-        // tumor VAF < 0.35) strongly indicates a recurrent mapping/STR artifact rather than TiN.
-        let normal_indel_veto = !is_hotspot && is_indel_like && normal_alt >= 1 && vc.vaf < 0.35;
+            || (normal_alt > 0 && !deep_stray_hint_ok && fisher_p > cfg.max_fisher_p)
+            || (!is_hotspot
+                && !is_large_indel
+                && vc.mean_mapq < 48.0
+                && (tlod < 10.0 || is_indel_like))
+            || (!is_hotspot
+                && is_large_indel
+                && (vc.mean_mapq < 30.0
+                    || (vc.mean_mapq < 38.0 && tlod < 10.0)
+                    || large_indel_orient_artifact))
+            || (!is_hotspot && is_1bp_indel && vc.mean_mapq < 50.0 && (vc.vaf < 0.15 || tlod < 25.0))
+            || (!is_hotspot && !is_large_indel && vc.vaf < 0.08 && vc.mean_mapq < 50.0)
+            || (!is_hotspot
+                && !is_indel_like
+                && vc.alt_cnt <= 3
+                && (tlod < 6.5 || vc.mean_mapq < 50.0))
+            || (!is_hotspot
+                && is_indel_like
+                && (vc.alt_cnt < 3
+                    || (vc.alt_cnt == 3
+                        && ((tlod < 6.5
+                            && !(tlod >= 6.2 && vc.vaf >= 0.20 && vc.mean_mapq >= 55.0))
+                            || (!is_large_indel && vc.mean_mapq < 50.0)))
+                    || tlod < cfg.min_tlod));
+        let normal_indel_veto = !is_hotspot
+            && is_indel_like
+            && normal_alt >= 1
+            && vc.vaf < 0.35
+            && !deep_stray_hint_ok;
         // On deep (>=100x) patterned-flowcell WES (e.g., NovaSeq), 0.5-1.5% index hopping / TiN
         // bleeds 1-3 reads of high-VAF somatic SNVs (e.g. BRAF V600E) or clonal LOH/hom indels
         // (e.g. GRIK4 / CDKN2A) into the matched normal. Allow up to 3 normal reads when normal
@@ -893,6 +937,9 @@ mod tests {
                     mapq_sum: (alt as u64) * 58,
                     haplotype_lod: (alt as f64) * 4.0,
                     is_itd: false,
+                    diploid_gt_code: 0,
+                    diploid_gq: 0,
+                    diploid_qual: 0.0,
                 });
             }
             p

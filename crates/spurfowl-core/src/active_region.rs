@@ -23,16 +23,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Width of an active-region trigger tile in bp.
 pub const ACTIVE_TILE_BP: u32 = 200;
-/// Cap on event reads stored per active tile.
-pub const MAX_EVENT_READS_PER_TILE: usize = 96;
+/// Cap on event reads stored per active tile (reservoir-sampled deterministically above cap).
+pub const MAX_EVENT_READS_PER_TILE: usize = 128;
 /// Separate cap on supporting REF reads per active tile (never evicts event reads!).
-pub const MAX_REF_READS_PER_TILE: usize = 48;
+pub const MAX_REF_READS_PER_TILE: usize = 64;
 /// Cap on buffered reads per forced tumor-probe verification tile in Matched Normal.
-pub const MAX_FORCED_READS_PER_TILE: usize = 128;
-/// Per-target byte-arena ceiling (2 MB) preventing coordinate-sorted FASTQs from starving later chroms.
-pub const MAX_TARGET_ARENA_BYTES: usize = 2 * 1024 * 1024;
-/// Global hard ceiling on total active-region byte-arena RAM across a whole human WES (192 MB).
-pub const MAX_GLOBAL_ARENA_BYTES: usize = 192 * 1024 * 1024;
+pub const MAX_FORCED_READS_PER_TILE: usize = 192;
+/// Per-target byte-arena ceiling (8 MB) preventing coordinate-sorted FASTQs from starving later chroms.
+pub const MAX_TARGET_ARENA_BYTES: usize = 8 * 1024 * 1024;
+/// Global hard ceiling on total active-region byte-arena RAM across a whole human WES (1 GiB).
+pub const MAX_GLOBAL_ARENA_BYTES: usize = 1024 * 1024 * 1024;
 /// Cap on distinct CIGAR indel hints stored per tile.
 const MAX_CIGAR_HINTS_PER_TILE: usize = 64;
 /// Cooldown (blocked writes) between cold-tile eviction sweeps when the arena stays saturated.
@@ -115,6 +115,20 @@ pub const fn pack_normal_indel_hint_key(chrom_id: u32, pos: u32, delta_len: i16)
     (chrom_id, pos / 8, delta_len)
 }
 
+/// Deterministic SplitMix64 priority key for thread-invariant reservoir sampling inside a tile.
+#[inline]
+const fn reservoir_priority_key(frag_id: u32, local_start: u32, is_rc: bool) -> u64 {
+    let mut z = ((frag_id as u64) << 32) | ((local_start as u64) << 1) | (is_rc as u64);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+const fn packed_read_byte_len(seq_len: usize) -> usize {
+    seq_len.div_ceil(4) + seq_len.div_ceil(2)
+}
+
 /// Flat-arena buffered state for one triggered active tile `(target_id, tile_idx)`.
 #[derive(Default)]
 pub struct ActiveTileBuffer {
@@ -125,10 +139,52 @@ pub struct ActiveTileBuffer {
     pub is_core_or_splice: bool,
     pub reads: Vec<CompactReadMeta>,
     pub arena: Vec<u8>,
+    pub dead_arena_bytes: usize,
     pub cigar_hints: FxHashMap<CigarIndelHint, u32>,
 }
 
 impl ActiveTileBuffer {
+    fn pack_payload_into(seq_fwd_ref: &[u8], qual_fwd_ref: &[u8], dst: &mut Vec<u8>) {
+        pack_2bit_append(seq_fwd_ref, dst);
+        let q_bytes = qual_fwd_ref.len().div_ceil(2);
+        dst.reserve(q_bytes);
+        let mut i = 0usize;
+        while i < qual_fwd_ref.len() {
+            // Preserve `b'N'` using `q4 == 0` sentinel; valid ACGT bases use `1..=15`.
+            let q0 = if base_to_2bit(seq_fwd_ref[i]) >= 4 {
+                0u8
+            } else {
+                (qual_fwd_ref[i].saturating_sub(33) / 3).clamp(1, 15)
+            };
+            let q1 = if i + 1 < qual_fwd_ref.len() {
+                if base_to_2bit(seq_fwd_ref[i + 1]) >= 4 {
+                    0u8
+                } else {
+                    (qual_fwd_ref[i + 1].saturating_sub(33) / 3).clamp(1, 15)
+                }
+            } else {
+                0u8
+            };
+            dst.push(q0 | (q1 << 4));
+            i += 2;
+        }
+    }
+
+    fn compact_arena(&mut self) -> usize {
+        let old_len = self.arena.len();
+        let mut new_arena = Vec::with_capacity(old_len.saturating_sub(self.dead_arena_bytes));
+        for m in &mut self.reads {
+            let blen = packed_read_byte_len(m.seq_len as usize);
+            let old_off = m.arena_off as usize;
+            let new_off = new_arena.len() as u32;
+            new_arena.extend_from_slice(&self.arena[old_off..old_off + blen]);
+            m.arena_off = new_off;
+        }
+        self.arena = new_arena;
+        self.dead_arena_bytes = 0;
+        old_len.saturating_sub(self.arena.len())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn push_read(
         &mut self,
@@ -147,29 +203,7 @@ impl ActiveTileBuffer {
     ) -> usize {
         let before = self.arena.len();
         let arena_off = before as u32;
-        pack_2bit_append(seq_fwd_ref, &mut self.arena);
-        let q_bytes = qual_fwd_ref.len().div_ceil(2);
-        self.arena.reserve(q_bytes);
-        let mut i = 0usize;
-        while i < qual_fwd_ref.len() {
-            // Preserve `b'N'` using `q4 == 0` sentinel; valid ACGT bases use `1..=15`.
-            let q0 = if base_to_2bit(seq_fwd_ref[i]) >= 4 {
-                0u8
-            } else {
-                (qual_fwd_ref[i].saturating_sub(33) / 3).clamp(1, 15)
-            };
-            let q1 = if i + 1 < qual_fwd_ref.len() {
-                if base_to_2bit(seq_fwd_ref[i + 1]) >= 4 {
-                    0u8
-                } else {
-                    (qual_fwd_ref[i + 1].saturating_sub(33) / 3).clamp(1, 15)
-                }
-            } else {
-                0u8
-            };
-            self.arena.push(q0 | (q1 << 4));
-            i += 2;
-        }
+        Self::pack_payload_into(seq_fwd_ref, qual_fwd_ref, &mut self.arena);
         let flags = (is_rc as u8)
             | ((is_f1r2 as u8) << 1)
             | ((is_paired as u8) << 2)
@@ -186,6 +220,90 @@ impl ActiveTileBuffer {
             flags,
         });
         self.arena.len() - before
+    }
+
+    /// Deterministically reservoir-sample a read into a saturated tile class (`match_event_flag`)
+    /// using `reservoir_priority_key(frag_id, local_start, is_rc)`, reusing arena bytes in place
+    /// whenever the new read fits and compacting dead bytes if fragmentation exceeds 50%.
+    /// Returns the signed change in `self.arena.len()`.
+    #[allow(clippy::too_many_arguments)]
+    fn reservoir_replace_read(
+        &mut self,
+        frag_id: u32,
+        tile_idx: u16,
+        local_start: u32,
+        seq_fwd_ref: &[u8],
+        qual_fwd_ref: &[u8],
+        mapq: u8,
+        is_rc: bool,
+        is_f1r2: bool,
+        is_paired: bool,
+        is_event: bool,
+        left_clip: u16,
+        right_clip: u16,
+        match_event_flag: Option<bool>,
+    ) -> isize {
+        let incoming_key = reservoir_priority_key(frag_id, local_start, is_rc);
+        let mut worst_idx: Option<usize> = None;
+        let mut worst_key = 0u64;
+        for (idx_r, m) in self.reads.iter().enumerate() {
+            if let Some(want_ev) = match_event_flag {
+                if m.is_event() != want_ev {
+                    continue;
+                }
+            }
+            let k = reservoir_priority_key(m.frag_id, m.local_start, m.is_rc());
+            if worst_idx.is_none() || k > worst_key {
+                worst_key = k;
+                worst_idx = Some(idx_r);
+            }
+        }
+        let Some(slot) = worst_idx else {
+            return 0;
+        };
+        if incoming_key >= worst_key {
+            return 0;
+        }
+
+        let old_meta = self.reads[slot];
+        let old_len = packed_read_byte_len(old_meta.seq_len as usize);
+        let new_len = packed_read_byte_len(seq_fwd_ref.len());
+        let before = self.arena.len() as isize;
+        let flags = (is_rc as u8)
+            | ((is_f1r2 as u8) << 1)
+            | ((is_paired as u8) << 2)
+            | ((is_event as u8) << 3);
+
+        let arena_off = if new_len <= old_len {
+            let off = old_meta.arena_off as usize;
+            let mut tmp = Vec::with_capacity(new_len);
+            Self::pack_payload_into(seq_fwd_ref, qual_fwd_ref, &mut tmp);
+            self.arena[off..off + new_len].copy_from_slice(&tmp);
+            self.dead_arena_bytes += old_len - new_len;
+            old_meta.arena_off
+        } else {
+            let off = self.arena.len() as u32;
+            Self::pack_payload_into(seq_fwd_ref, qual_fwd_ref, &mut self.arena);
+            self.dead_arena_bytes += old_len;
+            off
+        };
+
+        self.reads[slot] = CompactReadMeta {
+            local_start,
+            arena_off,
+            frag_id,
+            seq_len: seq_fwd_ref.len() as u16,
+            left_clip,
+            right_clip,
+            tile_idx,
+            mapq,
+            flags,
+        };
+
+        if self.dead_arena_bytes * 2 >= self.arena.len() && self.dead_arena_bytes >= 1024 {
+            let _ = self.compact_arena();
+        }
+        self.arena.len() as isize - before
     }
 }
 
@@ -410,6 +528,7 @@ impl ActiveRegionCollector {
                 buf.reads.shrink_to_fit();
                 buf.arena.clear();
                 buf.arena.shrink_to_fit();
+                buf.dead_arena_bytes = 0;
                 buf.ref_reads_stored = 0;
                 self.total_arena_bytes = self.total_arena_bytes.saturating_sub(freed);
                 self.arena_evicted_tiles += 1;
@@ -485,31 +604,30 @@ fn is_adapter_or_polyg_clip(tail: &[u8]) -> bool {
     if n < 6 {
         return false;
     }
-    let g_cnt = tail.iter().filter(|&&b| b == b'G').count();
-    let c_cnt = tail.iter().filter(|&&b| b == b'C').count();
-    if g_cnt * 4 >= n * 3 || c_cnt * 4 >= n * 3 {
-        return true;
+    if n >= 8 {
+        let g_cnt = tail.iter().filter(|&&b| b == b'G').count();
+        let c_cnt = tail.iter().filter(|&&b| b == b'C').count();
+        // NovaSeq dark-cycle poly-G/poly-C tails are >=83.3% homopolymer G or C;
+        // requiring >=83.3% over >=8 bp avoids clipping genuine GC-rich coding exons.
+        if g_cnt * 6 >= n * 5 || c_cnt * 6 >= n * 5 {
+            return true;
+        }
     }
-    if n >= 8
-        && (memchr::memmem::find(tail, b"AGATCGGA").is_some()
-            || memchr::memmem::find(tail, b"TCCGATCT").is_some()
-            || memchr::memmem::find(tail, b"CTGTCTCT").is_some()
-            || memchr::memmem::find(tail, b"AGAGACAG").is_some())
-    {
-        return true;
-    }
-    false
+    memchr::memmem::find(tail, b"AGATCGGA").is_some()
+        || memchr::memmem::find(tail, b"TCCGATCT").is_some()
+        || memchr::memmem::find(tail, b"CTGTCTCT").is_some()
+        || memchr::memmem::find(tail, b"AGAGACAG").is_some()
 }
 
-/// Returns `true` if a soft-clipped tail has mean Phred >= 20 (rejecting low-quality 3' sequencing
-/// tails while preserving genuine high-BQ ITDs, large deletions, and structural breakpoints).
+/// Returns `true` if a soft-clipped tail has mean Phred >= 18 (rejecting low-quality 3' sequencing
+/// tails while preserving genuine high-BQ ITDs, medium/large indels, and structural breakpoints).
 #[inline]
 fn is_high_qual_clip_tail(qual_tail: &[u8]) -> bool {
     if qual_tail.is_empty() {
         return false;
     }
     let q_sum: usize = qual_tail.iter().map(|&q| q.saturating_sub(33) as usize).sum();
-    q_sum >= qual_tail.len() * 20
+    q_sum >= qual_tail.len() * 18
 }
 
 impl ActiveRegionCollector {
@@ -556,9 +674,9 @@ impl ActiveRegionCollector {
         clustered_mm_local: Option<u32>,
         is_core_at: impl FnOnce(u32) -> bool,
     ) {
-        // Low-MAPQ (<15) paralog/multimapper reads cannot pass variant MAPQ filters (>=35) and
+        // Low-MAPQ (<12) paralog/multimapper reads cannot pass variant MAPQ filters (>=35) and
         // must not flood active-region assembly tiles (still preserve forced matched-normal tiles).
-        if aln.mapq < 15 {
+        if aln.mapq < 12 {
             if !self.forced_tiles.is_empty() {
                 self.record_supporting_ref_read(
                     frag_id,
@@ -571,12 +689,12 @@ impl ActiveRegionCollector {
             }
             return;
         }
-        let interior_left_clip = aln.left_clip >= 10
+        let interior_left_clip = aln.left_clip >= 6
             && aln.local_start > 5
             && (aln.left_clip as usize) <= seq_fwd_ref.len()
             && !is_adapter_or_polyg_clip(&seq_fwd_ref[..aln.left_clip as usize])
             && is_high_qual_clip_tail(&qual_fwd_ref[..aln.left_clip as usize]);
-        let interior_right_clip = aln.right_clip >= 10
+        let interior_right_clip = aln.right_clip >= 6
             && (aln.local_start + aln.ref_len + 5) < target_len
             && (aln.right_clip as usize) <= seq_fwd_ref.len()
             && !is_adapter_or_polyg_clip(
@@ -625,7 +743,7 @@ impl ActiveRegionCollector {
                     }
                     CigarOp::Ins(n) => {
                         let nu = n as usize;
-                        if aln_q_off >= 8 && aln_q_off + nu + 8 <= aln_q_len {
+                        if aln_q_off >= 4 && aln_q_off + nu + 4 <= aln_q_len {
                             has_interior_indel = true;
                             event_pos = r_off;
                             if q_off + nu <= q_len {
@@ -640,7 +758,7 @@ impl ActiveRegionCollector {
                         aln_q_off += nu;
                     }
                     CigarOp::Del(n) => {
-                        if aln_q_off >= 8 && aln_q_off + 8 <= aln_q_len {
+                        if aln_q_off >= 4 && aln_q_off + 4 <= aln_q_len {
                             has_interior_indel = true;
                             event_pos = r_off;
                             extracted_hints.push(CigarIndelHint {
@@ -731,6 +849,33 @@ impl ActiveRegionCollector {
             );
             *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
             self.total_arena_bytes += added;
+        } else if allow_payload && event_stored >= MAX_EVENT_READS_PER_TILE {
+            let delta = entry.reservoir_replace_read(
+                frag_id,
+                tile_idx.min(u16::MAX as u32) as u16,
+                aln.local_start,
+                seq_fwd_ref,
+                qual_fwd_ref,
+                aln.mapq,
+                aln.is_rc,
+                is_f1r2,
+                is_paired,
+                true,
+                aln.left_clip,
+                aln.right_clip,
+                Some(true),
+            );
+            if delta > 0 {
+                let d = delta as usize;
+                *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += d;
+                self.total_arena_bytes += d;
+            } else if delta < 0 {
+                let d = (-delta) as usize;
+                if let Some(tb) = self.target_arena_bytes.get_mut(&aln.target_id) {
+                    *tb = tb.saturating_sub(d);
+                }
+                self.total_arena_bytes = self.total_arena_bytes.saturating_sub(d);
+            }
         } else if allow_payload
             && event_stored < MAX_EVENT_READS_PER_TILE
             && tgt_bytes < MAX_TARGET_ARENA_BYTES
@@ -875,13 +1020,44 @@ impl ActiveRegionCollector {
                         *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += added;
                         self.total_arena_bytes += added;
                     }
+                } else if allow_payload
+                    && ref_worthy
+                    && (entry.ref_reads_stored as usize) >= MAX_REF_READS_PER_TILE
+                {
+                    let delta = entry.reservoir_replace_read(
+                        frag_id,
+                        tile_idx.min(u16::MAX as u32) as u16,
+                        aln.local_start,
+                        seq_fwd_ref,
+                        qual_fwd_ref,
+                        aln.mapq,
+                        aln.is_rc,
+                        is_f1r2,
+                        is_paired,
+                        false,
+                        aln.left_clip,
+                        aln.right_clip,
+                        Some(false),
+                    );
+                    if delta > 0 {
+                        let d = delta as usize;
+                        *self.target_arena_bytes.entry(aln.target_id).or_insert(0) += d;
+                        self.total_arena_bytes += d;
+                    } else if delta < 0 {
+                        let d = (-delta) as usize;
+                        if let Some(tb) = self.target_arena_bytes.get_mut(&aln.target_id) {
+                            *tb = tb.saturating_sub(d);
+                        }
+                        self.total_arena_bytes = self.total_arena_bytes.saturating_sub(d);
+                    }
                 }
             }
         }
     }
 }
 
-/// One assembled & joint Pair-HMM-verified variant event (indel, MNV, complex delins, or ITD).
+/// One assembled & joint Pair-HMM-verified variant event (indel, MNV, complex delins, ITD, or
+/// phased/clustered SNV inside an active region).
 #[derive(Clone, Debug)]
 pub struct AssembledVariant {
     pub chrom_id: u32,
@@ -900,9 +1076,15 @@ pub struct AssembledVariant {
     pub mapq_sum: u64,
     pub haplotype_lod: f64,
     pub is_itd: bool,
+    /// Diploid haplotype-pair MAP genotype code (`0` = unset, `1` = `0/1`, `2` = `1/1`, `3` = `1/2` compound-het).
+    pub diploid_gt_code: u8,
+    /// Diploid haplotype-pair Phred genotype quality (`0..=99`).
+    pub diploid_gq: u16,
+    /// Diploid haplotype-pair Phred variant quality (`0.0..=999.0`).
+    pub diploid_qual: f32,
 }
 
-/// Reusable per-thread Pair-HMM DP scratch buffers + precomputed `[f64; 64]` / `[f32; 64]` LUTs.
+/// Reusable per-thread Pair-HMM DP + DBG + fragment-likelihood scratch buffers & LUTs.
 pub struct PairHmmScratch {
     cur_m: Vec<f64>,
     cur_i: Vec<f64>,
@@ -915,6 +1097,13 @@ pub struct PairHmmScratch {
     p_match_f32: [f32; 64],
     p_mismatch_f32: [f32; 64],
     ln_match: [f64; 64],
+    dbg_kmer_cnt: FxHashMap<u64, u32>,
+    dbg_adj: FxHashMap<u64, [u32; 4]>,
+    dbg_visited: FxHashSet<u64>,
+    dbg_cur_seq: Vec<u8>,
+    frag_ref_w: Vec<(f64, f64)>,
+    frag_alt_lls: Vec<f64>,
+    dip_d_mat: Vec<f64>,
 }
 
 impl Default for PairHmmScratch {
@@ -951,6 +1140,13 @@ impl PairHmmScratch {
             p_match_f32,
             p_mismatch_f32,
             ln_match,
+            dbg_kmer_cnt: FxHashMap::default(),
+            dbg_adj: FxHashMap::default(),
+            dbg_visited: FxHashSet::default(),
+            dbg_cur_seq: Vec::with_capacity(1024),
+            frag_ref_w: Vec::with_capacity(256),
+            frag_alt_lls: Vec::with_capacity(2048),
+            dip_d_mat: Vec::with_capacity(2304),
         }
     }
 }
@@ -1196,7 +1392,25 @@ pub fn assemble_all_active_regions_with_probes(
 
     let mut by_target: FxHashMap<u32, Vec<(u32, ActiveTileBuffer)>> = FxHashMap::default();
     for ((tid, tile_idx), buf) in tile_entries {
-        if buf.event_reads >= min_event_reads && !buf.reads.is_empty() {
+        if buf.event_reads < min_event_reads || buf.reads.is_empty() {
+            continue;
+        }
+        // Sound noise-tile pre-screen (runs AFTER `normal_indel_hints` and `probe_work_items`
+        // have already been extracted across 100% of tiles):
+        // - Inside core + splice regions: skip only extreme high-depth pure-clip/mismatch noise
+        //   tiles with zero CIGAR indel hints and < 1.5% total event-read fraction.
+        // - In deep intronic capture padding (>±20 bp outside target exons): skip pure-clip/mismatch
+        //   noise tiles (<4 event reads or <4% event rate) and <2.5% high-depth intronic noise tiles.
+        let skip_noise = if buf.is_core_or_splice {
+            buf.cigar_hints.is_empty()
+                && buf.total_tile_reads >= 150
+                && buf.event_reads.saturating_mul(65) < buf.total_tile_reads
+        } else if buf.cigar_hints.is_empty() {
+            buf.event_reads < 4 || buf.event_reads.saturating_mul(25) < buf.total_tile_reads
+        } else {
+            buf.total_tile_reads >= 80 && buf.event_reads.saturating_mul(40) < buf.total_tile_reads
+        };
+        if !skip_noise {
             by_target.entry(tid).or_default().push((tile_idx, buf));
         }
     }
@@ -1406,11 +1620,17 @@ fn verify_probe_window(
     }
 
     // Also assemble Normal's own local DBG haplotypes so Normal's true diploid haplotypes are present
+    // (k=31 primary; k=21 fallback only if k=31 found 0 paths).
+    let mut normal_dbg_found = 0usize;
     for &k in &[31usize, 21usize] {
+        if k == 21 && normal_dbg_found > 0 {
+            break;
+        }
         if ref_hap.len() <= k + 10 || candidate_haps.len() >= 18 {
             break;
         }
-        for hap in assemble_local_dbg(&ref_hap, unpacked, k, 2) {
+        for hap in assemble_local_dbg(&ref_hap, unpacked, k, 2, hmm_scratch) {
+            normal_dbg_found += 1;
             if seen_haps.insert(hap.clone()) {
                 candidate_haps.push(hap);
             }
@@ -1498,19 +1718,29 @@ fn assemble_one_window(
 
     // 2. Deterministic zero-clone in-place backtracking local de Bruijn graph assembly
     //    Use k=31 first (resolves 6-28 bp coding tandem repeats without DBG cycles, like GATK),
-    //    then fall back to k=21 for lower-coverage or high-SNP regions.
-    for &k in &[31usize, 21usize] {
-        if ref_hap.len() <= k + 10 {
-            continue;
-        }
-        let dbg_haps = assemble_local_dbg(&ref_hap, unpacked, k, min_alt.min(2) as usize);
+    //    and run k=21 strictly as fallback when k=31 produced no paths (low coverage or dense SNPs)
+    //    or failed to recover any length-changing haplotype despite CIGAR indel hints.
+    let mut k31_found = 0usize;
+    if ref_hap.len() > 31 + 10 {
+        let dbg_haps = assemble_local_dbg(&ref_hap, unpacked, 31, min_alt.min(2) as usize, hmm_scratch);
+        k31_found = dbg_haps.len();
         for hap in dbg_haps {
             if seen_haps.insert(hap.clone()) {
                 candidate_haps.push(hap);
             }
         }
-        if candidate_haps.len() >= 16 {
-            break;
+    }
+    let need_k21_fallback = k31_found == 0
+        || (!hints.is_empty() && candidate_haps.iter().all(|h| h.len() == ref_hap.len()));
+    if need_k21_fallback && candidate_haps.len() < 16 && ref_hap.len() > 21 + 10 {
+        let dbg_haps = assemble_local_dbg(&ref_hap, unpacked, 21, min_alt.min(2) as usize, hmm_scratch);
+        for hap in dbg_haps {
+            if seen_haps.insert(hap.clone()) {
+                candidate_haps.push(hap);
+            }
+            if candidate_haps.len() >= 16 {
+                break;
+            }
         }
     }
 
@@ -1613,7 +1843,8 @@ fn score_candidate_haps_window(
     only_edits: Option<&FxHashSet<AtomicEditKey>>,
     hmm_scratch: &mut PairHmmScratch,
 ) -> (Vec<AssembledVariant>, Vec<TumorHaplotypeProbe>) {
-    // Dynamic tight Pair-HMM band sizing: ±16 bp for short indels (<=6 bp), widening to cover ITDs/large dels
+    // Dynamic tight Pair-HMM band sizing: ±16 bp for short indels (<=6 bp), widening up to ±44 bp
+    // (width 89 <= MAX_STACK_W=95) so 100% of Pair-HMM calls stay in the stack NEON `f32` fast-path!
     let max_cand_delta = candidate_haps
         .iter()
         .map(|h| h.len().abs_diff(ref_hap.len()))
@@ -1622,7 +1853,7 @@ fn score_candidate_haps_window(
     let band = if max_cand_delta <= 6 {
         16usize
     } else {
-        (24usize.max(max_cand_delta + 16)).min(160)
+        (24usize.max(max_cand_delta + 12)).min(44)
     };
 
     // Group reads by `frag_id` so overlapping R1/R2 pairs are scored jointly ONCE per molecule!
@@ -1679,11 +1910,30 @@ fn score_candidate_haps_window(
     }
     let mut edit_index: FxHashMap<(usize, Vec<u8>, Vec<u8>), usize> = FxHashMap::default();
     let mut edit_specs: Vec<AtomicEditSpec> = Vec::new();
+    // Track atomic edit ranges carried by each haplotype so diploid compound-het (`1/2`)
+    // classification can verify the partner haplotype carries a distinct overlapping alt edit.
+    let mut hap_edit_indices: Vec<Vec<usize>> = vec![Vec::new(); candidate_haps.len()];
     for (hi, alt_hap) in candidate_haps.iter().enumerate() {
         let edits = diff_haplotypes_minimal(ref_hap, alt_hap);
+        let non_snv_spans: smallvec::SmallVec<[(usize, usize); 4]> = edits
+            .iter()
+            .filter(|(_, r, a)| !(r.len() == 1 && a.len() == 1))
+            .map(|(p, r, _)| (*p, *p + r.len()))
+            .collect();
+        if non_snv_spans.is_empty() {
+            continue;
+        }
         for (rel_pos, ref_a, alt_a) in edits {
             if ref_a.len() == 1 && alt_a.len() == 1 {
-                continue;
+                // Keep phased SNVs inside active regions ONLY when within <=15 bp of a non-SNV
+                // edit on the same haplotype (recovers SNVs adjacent to indels without running
+                // full Pair-HMM + diploid scoring on tens of thousands of SNV-only windows!).
+                let near_non_snv = non_snv_spans
+                    .iter()
+                    .any(|&(s, e)| rel_pos + 15 >= s && rel_pos <= e + 15);
+                if !near_non_snv {
+                    continue;
+                }
             }
             if let Some(filter) = only_edits {
                 if !filter.contains(&(rel_pos, ref_a.clone(), alt_a.clone())) {
@@ -1711,6 +1961,9 @@ fn score_candidate_haps_window(
             if !edit_specs[ei].carrying_haps.contains(&hi) {
                 edit_specs[ei].carrying_haps.push(hi);
             }
+            if !hap_edit_indices[hi].contains(&ei) {
+                hap_edit_indices[hi].push(ei);
+            }
             edit_specs[ei].is_itd |= is_itd;
         }
     }
@@ -1718,14 +1971,59 @@ fn score_candidate_haps_window(
         return (Vec::new(), Vec::new());
     }
 
+    // Precompute each candidate haplotype's exact modified span `[prefix_eq, mod_e)` relative to
+    // `ref_hap` plus net length delta `alt_len - ref_len`. Any read sitting strictly inside the
+    // byte-identical left prefix (`approx_off + m + band < prefix_eq`) or strictly inside the
+    // byte-identical right suffix (`approx_off >= mod_e + band`) has `LL(read | alt_hap) == LL(read | ref_hap)`
+    // identically and skips Pair-HMM DP in O(1)!
+    struct HapModSpan {
+        prefix_eq: usize,
+        mod_e: usize,
+        len_delta: isize,
+    }
+    let ref_len = ref_hap.len();
+    let mut hap_spans: Vec<HapModSpan> = Vec::with_capacity(candidate_haps.len());
+    let mut union_mod_s = usize::MAX;
+    let mut union_mod_e = 0usize;
+    for alt_hap in candidate_haps {
+        let alt_len = alt_hap.len();
+        let min_len = ref_len.min(alt_len);
+        let mut prefix_eq = 0usize;
+        while prefix_eq < min_len && ref_hap[prefix_eq] == alt_hap[prefix_eq] {
+            prefix_eq += 1;
+        }
+        let max_suf = min_len - prefix_eq;
+        let mut suffix_eq = 0usize;
+        while suffix_eq < max_suf
+            && ref_hap[ref_len - 1 - suffix_eq] == alt_hap[alt_len - 1 - suffix_eq]
+        {
+            suffix_eq += 1;
+        }
+        let mod_e = ref_len - suffix_eq;
+        union_mod_s = union_mod_s.min(prefix_eq);
+        union_mod_e = union_mod_e.max(mod_e);
+        hap_spans.push(HapModSpan {
+            prefix_eq,
+            mod_e,
+            len_delta: alt_len as isize - ref_len as isize,
+        });
+    }
+
     let n_alts = candidate_haps.len();
     let mut alt_lls = vec![0.0f64; n_alts];
+    // Flat reusable per-fragment likelihood storage (zero per-fragment Vec heap allocations!).
+    hmm_scratch.frag_ref_w.clear();
+    hmm_scratch.frag_alt_lls.clear();
+    let mut n_scored_frags: usize = 0;
+    let mut hap_gain_sum = vec![0.0f64; n_alts];
 
     for fid in frag_order {
         let mate_indices = &by_frag[&fid];
         let mut ll_ref_frag = 0.0f64;
         alt_lls.fill(0.0);
         let mut any_scored = false;
+        let mut any_overlapped_mod = false;
+        let mut frag_has_clip = false;
         let mut frag_span_s = usize::MAX;
         let mut frag_span_e = 0usize;
         let mut rep_meta = unpacked[mate_indices[0]].2;
@@ -1759,29 +2057,57 @@ fn score_candidate_haps_window(
             }
             let q_sub = &seq[q_s..q_e];
             let qual_sub = &qual[q_s..q_e];
+            let m_len = q_sub.len();
             let approx_off = ((unclipped_start + q_s as i64) - win_s as i64).max(0) as usize;
-            let span_s = approx_off.min(ref_hap.len());
-            let span_e = (approx_off + (q_e - q_s)).min(ref_hap.len());
+            let span_s = approx_off.min(ref_len);
+            let span_e = (approx_off + m_len).min(ref_len);
             frag_span_s = frag_span_s.min(span_s);
             frag_span_e = frag_span_e.max(span_e);
 
-            let ll_r = pair_hmm_log_lik_banded(q_sub, qual_sub, ref_hap, approx_off, band, hmm_scratch);
-            ll_ref_frag += ll_r;
-            for (hi, alt_hap) in candidate_haps.iter().enumerate() {
-                alt_lls[hi] +=
-                    pair_hmm_log_lik_banded(q_sub, qual_sub, alt_hap, approx_off, band, hmm_scratch);
-            }
-            let mean_q = qual_sub.iter().map(|&q| q as u64).sum::<u64>() / qual_sub.len() as u64;
+            let mean_q = qual_sub.iter().map(|&q| q as u64).sum::<u64>() / m_len as u64;
             frag_mean_q_sum += mean_q;
             frag_scored_mates += 1;
             if !any_scored || mean_q > best_mate_bq || (mean_q == best_mate_bq && r.is_event() && !rep_meta.is_event()) {
                 best_mate_bq = mean_q;
                 rep_meta = *r;
             }
+            if r.left_clip >= 6 || r.right_clip >= 6 {
+                frag_has_clip = true;
+            }
             any_scored = true;
+
+            // Lossless union-span check: if this mate lies strictly outside every haplotype's
+            // modified span ± band, then `LL(mate | alt_hap) == LL(mate | ref_hap)` for ALL
+            // candidate haplotypes, contributing 0.0 to every relative likelihood!
+            let outside_all = approx_off + m_len + band < union_mod_s
+                || approx_off >= union_mod_e + band;
+            if outside_all {
+                continue;
+            }
+            any_overlapped_mod = true;
+
+            let ll_r = pair_hmm_log_lik_banded(q_sub, qual_sub, ref_hap, approx_off, band, hmm_scratch);
+            ll_ref_frag += ll_r;
+            for (hi, (alt_hap, hs)) in candidate_haps.iter().zip(hap_spans.iter()).enumerate() {
+                if approx_off + m_len + band < hs.prefix_eq || approx_off >= hs.mod_e + band {
+                    alt_lls[hi] += ll_r;
+                } else {
+                    let alt_approx = if approx_off >= hs.mod_e {
+                        (approx_off as isize + hs.len_delta).max(0) as usize
+                    } else {
+                        approx_off
+                    };
+                    alt_lls[hi] +=
+                        pair_hmm_log_lik_banded(q_sub, qual_sub, alt_hap, alt_approx, band, hmm_scratch);
+                }
+            }
         }
 
         if !any_scored {
+            continue;
+        }
+        n_scored_frags += 1;
+        if !any_overlapped_mod {
             continue;
         }
 
@@ -1802,10 +2128,37 @@ fn score_candidate_haps_window(
         };
         let mean_q = (frag_mean_q_sum / frag_scored_mates.max(1)) as f64;
 
+        let mut any_diff_from_ref = false;
+        for (hi, &ll) in alt_lls.iter().enumerate() {
+            let gain = (ll - ll_ref_frag).clamp(-40.0, 40.0);
+            if gain.abs() > 1e-9 {
+                any_diff_from_ref = true;
+            }
+            if gain > 1.0 {
+                hap_gain_sum[hi] += gain * scale;
+            }
+        }
+        if any_diff_from_ref {
+            hmm_scratch.frag_ref_w.push((ll_ref_frag, scale));
+            hmm_scratch.frag_alt_lls.extend_from_slice(&alt_lls);
+        }
+
         // Per-atomic-edit marginalization across all candidate haplotypes!
         for es in &mut edit_specs {
             let edit_end = es.rel_pos + es.ref_a.len();
-            if frag_span_s > es.rel_pos + 2 || frag_span_e + 2 < edit_end {
+            let del_pad = es.ref_a.len().saturating_sub(es.alt_a.len());
+            let indel_len = es.ref_a.len().abs_diff(es.alt_a.len());
+            // A fragment carrying a deletion of `del_pad` bp does NOT consume those `del_pad`
+            // reference bases: either it spans `[es.rel_pos, edit_end]` end-to-end (CIGAR `D`)
+            // OR it has a soft-clip (`>=6 bp`) crossing at least one deletion breakpoint with
+            // >=10 bp anchored on the aligned flank and >=6 bp clipped past the breakpoint.
+            // Unclipped reads merely terminating inside a large deletion are rejected!
+            let full_span = frag_span_s <= es.rel_pos + 2 && frag_span_e + 2 >= edit_end;
+            let clip_spans_del = del_pad > 0
+                && frag_has_clip
+                && ((frag_span_s + 10 <= es.rel_pos && frag_span_e >= es.rel_pos + 6)
+                    || (frag_span_s + 6 <= edit_end && frag_span_e >= edit_end + 10));
+            if !full_span && !clip_spans_del {
                 continue;
             }
             let mut ll_with = f64::NEG_INFINITY;
@@ -1821,9 +2174,17 @@ fn score_candidate_haps_window(
             }
             let delta = (ll_with - ll_without).clamp(-40.0, 40.0);
             let is_snv = es.ref_a.len() == 1 && es.alt_a.len() == 1;
-            // For 1-bp SNVs, require delta > 3.5 (~BQ >= 12 / 15 Phred) to reject low-BQ noise;
-            // for indels/MNVs/ITDs, delta > 1.2 (~5.2 Phred).
-            let alt_thresh = if is_snv { 3.5 } else { 1.2 };
+            // For 1-bp SNVs, require delta > 3.5 (~15 Phred); for large (>=20 bp) indels/ITDs
+            // during de novo assembly (`only_edits.is_none()`), require delta > 8.0 (~35 Phred)
+            // to reject short coincidental overhang alignments while keeping matched-normal probe
+            // verification (`only_edits.is_some()`) maximally sensitive at delta > 1.2!
+            let alt_thresh = if is_snv {
+                3.5
+            } else if indel_len >= 20 && only_edits.is_none() {
+                8.0
+            } else {
+                1.2
+            };
             let ref_thresh = if is_snv { -3.5 } else { -0.5 };
             if delta > alt_thresh {
                 es.alt_cnt_raw += 1;
@@ -1843,16 +2204,126 @@ fn score_candidate_haps_window(
                 }
                 es.bq_sum += mean_q * scale;
                 es.mapq_sum += (rep_meta.mapq as f64) * scale;
-            } else if delta <= ref_thresh && frag_span_s <= es.rel_pos && frag_span_e >= edit_end {
-                es.ref_local += 1;
-                es.ref_local_scaled += scale;
+            } else if delta <= ref_thresh {
+                let ref_spans = if del_pad <= 10 {
+                    frag_span_s <= es.rel_pos && frag_span_e >= edit_end
+                } else {
+                    (frag_span_s <= es.rel_pos && frag_span_e >= es.rel_pos + 6)
+                        || (frag_span_s + 6 <= edit_end && frag_span_e >= edit_end)
+                };
+                if ref_spans {
+                    es.ref_local += 1;
+                    es.ref_local_scaled += scale;
+                }
             }
+        }
+    }
+
+    // Fast abort: if zero atomic edits passed `min_alt`, skip the entire O(M^2) diploid loop!
+    if !edit_specs.iter().any(|es| es.alt_cnt_raw >= min_alt) {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Exact diploid haplotype-pair `(h_i, h_j)` Pair-HMM posterior evaluation across top haplotypes:
+    //   LL(h_i, h_j) = sum_frag w_frag * log(0.5 * P(frag | h_i) + 0.5 * P(frag | h_j))
+    // Cleanly resolves compound-het (`1/2`) multi-allelic STRs, homozygous (`1/1`) indels, and
+    // phased SNV+indel haplotypes without treating the second alt allele as REF!
+    let mut top_alt_haps: Vec<usize> = (0..n_alts).filter(|&hi| hap_gain_sum[hi] > 0.0).collect();
+    top_alt_haps.sort_unstable_by(|&a, &b| {
+        hap_gain_sum[b]
+            .total_cmp(&hap_gain_sum[a])
+            .then_with(|| a.cmp(&b))
+    });
+    top_alt_haps.truncate(8); // h_0 = REF + up to 8 top alt haps => M <= 9 (<= 45 unordered pairs)
+    let m_haps = 1 + top_alt_haps.len();
+
+    // Coalescent diploid priors (0/0 = 1, 0/1 = theta, 1/1 = 0.5*theta, compound-het 1/2 = theta*0.01)
+    let lp_het = (2e-3_f64).ln();
+    let lp_hom = (1e-3_f64).ln();
+    let lp_comp_het = (2e-5_f64).ln();
+
+    // Helper: log(0.5 * exp(a) + 0.5 * exp(b)) with fast branches skipping exp()/ln() when equal or far apart.
+    #[inline]
+    fn log_half_sum_exp(a: f64, b: f64) -> f64 {
+        let diff = (a - b).abs();
+        if diff < 1e-12 {
+            return a;
+        }
+        let hi = a.max(b);
+        if !hi.is_finite() {
+            return hi;
+        }
+        if diff > 37.0 {
+            return hi - std::f64::consts::LN_2;
+        }
+        hi + (1.0 + (-diff).exp()).ln() - std::f64::consts::LN_2
+    }
+
+    // Overdispersion dampening matching `compute_diploid_gt` (`rho = 0.015`) so diploid GQ/QUAL
+    // stay calibrated at high WES depth (100–200x).
+    let dip_damp = if n_scored_frags > 1 {
+        1.0 / (1.0 + 0.015 * ((n_scored_frags - 1) as f64))
+    } else {
+        1.0
+    };
+
+    // Pack relative clamped deltas `[frag][slot]` into a contiguous L1-hot matrix so the O(M^2)
+    // pair loop accesses sequential memory with zero indirect indexing.
+    let n_diff_frags = hmm_scratch.frag_ref_w.len();
+    hmm_scratch.dip_d_mat.clear();
+    hmm_scratch.dip_d_mat.reserve(n_diff_frags * m_haps);
+    for (fi, &(ll_ref, _)) in hmm_scratch.frag_ref_w.iter().enumerate() {
+        let base = fi * n_alts;
+        hmm_scratch.dip_d_mat.push(0.0); // slot 0 = REF
+        for &hi in &top_alt_haps {
+            let d = (hmm_scratch.frag_alt_lls[base + hi] - ll_ref).clamp(-40.0, 40.0);
+            hmm_scratch.dip_d_mat.push(d);
+        }
+    }
+
+    let mut pair_posts: Vec<(usize, usize, f64)> = Vec::with_capacity(m_haps * (m_haps + 1) / 2);
+    let mut best_pair = (0usize, 0usize);
+    let mut best_pair_post = f64::NEG_INFINITY;
+    let d_mat = &hmm_scratch.dip_d_mat;
+    let frag_ref_w = &hmm_scratch.frag_ref_w;
+    for i in 0..m_haps {
+        for j in i..m_haps {
+            let prior = if i == 0 && j == 0 {
+                0.0
+            } else if i == 0 {
+                lp_het
+            } else if i == j {
+                lp_hom
+            } else {
+                lp_comp_het
+            };
+            let mut ll_sum = 0.0f64;
+            if i == j {
+                if i > 0 {
+                    for (fi, &(_, w)) in frag_ref_w.iter().enumerate() {
+                        ll_sum += d_mat[fi * m_haps + i] * w * dip_damp;
+                    }
+                }
+            } else {
+                for (fi, &(_, w)) in frag_ref_w.iter().enumerate() {
+                    let row = fi * m_haps;
+                    let d_i = d_mat[row + i];
+                    let d_j = d_mat[row + j];
+                    ll_sum += log_half_sum_exp(d_i, d_j) * w * dip_damp;
+                }
+            }
+            let post = ll_sum + prior;
+            if post > best_pair_post {
+                best_pair_post = post;
+                best_pair = (i, j);
+            }
+            pair_posts.push((i, j, post));
         }
     }
 
     let mut out = Vec::new();
     let mut winning_hap_indices: FxHashSet<usize> = FxHashSet::default();
-    for es in edit_specs {
+    for (ei, es) in edit_specs.iter().enumerate() {
         // Require unscaled raw fragment support >= min_alt so 1-read saturated-tile artifacts
         // cannot scale past min_alt!
         if es.alt_cnt_raw < min_alt {
@@ -1882,13 +2353,85 @@ fn score_candidate_haps_window(
         } else {
             60.0
         };
+
+        // Marginalize diploid haplotype-pair posteriors for atomic edit `ei`:
+        let slot_has_edit = |slot: usize| -> bool {
+            slot > 0 && es.carrying_haps.contains(&top_alt_haps[slot - 1])
+        };
+        let mut post_00 = f64::NEG_INFINITY;
+        let mut post_01 = f64::NEG_INFINITY;
+        let mut post_11 = f64::NEG_INFINITY;
+        for &(i, j, post) in &pair_posts {
+            let hi_has = slot_has_edit(i);
+            let hj_has = slot_has_edit(j);
+            match (hi_has, hj_has) {
+                (false, false) => post_00 = post_00.max(post),
+                (true, false) | (false, true) => post_01 = post_01.max(post),
+                (true, true) => post_11 = post_11.max(post),
+            }
+        }
+        // Check if MAP diploid pair `(best_i, best_j)` is a true compound-het (`1/2`) at this locus:
+        // one winning haplotype carries `ei` and the partner winning haplotype carries a distinct
+        // overlapping/adjacent non-SNV edit (e.g. -2 bp del + +2 bp ins in the same STR).
+        let is_compound_het = best_pair.0 > 0
+            && best_pair.1 > 0
+            && best_pair.0 != best_pair.1
+            && (slot_has_edit(best_pair.0) ^ slot_has_edit(best_pair.1))
+            && {
+                let partner_slot = if slot_has_edit(best_pair.0) {
+                    best_pair.1
+                } else {
+                    best_pair.0
+                };
+                let partner_hi = top_alt_haps[partner_slot - 1];
+                let e_s = es.rel_pos;
+                let e_e = es.rel_pos + es.ref_a.len();
+                hap_edit_indices[partner_hi].iter().any(|&other_ei| {
+                    if other_ei == ei {
+                        return false;
+                    }
+                    let oe = &edit_specs[other_ei];
+                    let o_s = oe.rel_pos;
+                    let o_e = oe.rel_pos + oe.ref_a.len();
+                    o_s <= e_e + 2 && e_s <= o_e + 2
+                })
+            };
+
+        let (diploid_gt_code, diploid_gq, diploid_qual) =
+            if post_00.is_finite() && (post_01.is_finite() || post_11.is_finite()) {
+                let max_nonref = post_01.max(post_11);
+                let qual_phred =
+                    (10.0 * (max_nonref - post_00).max(0.0) / std::f64::consts::LN_10)
+                        .clamp(0.0, 999.0) as f32;
+                let mut scores = [post_00, post_01, post_11];
+                let (best_code, best_s, second_s) = if post_11 >= post_01 && post_11 >= post_00 {
+                    (2u8, post_11, post_01.max(post_00))
+                } else if post_01 >= post_00 {
+                    let code = if is_compound_het { 3u8 } else { 1u8 };
+                    (code, post_01, post_11.max(post_00))
+                } else {
+                    scores.sort_by(|a, b| b.total_cmp(a));
+                    (0u8, scores[0], scores[1])
+                };
+                let gq = if best_s.is_finite() && second_s.is_finite() {
+                    (10.0 * (best_s - second_s).max(0.0) / std::f64::consts::LN_10)
+                        .round()
+                        .clamp(0.0, 99.0) as u16
+                } else {
+                    0
+                };
+                (best_code, gq, qual_phred)
+            } else {
+                (0u8, 0u16, 0.0f32)
+            };
+
         let genomic_pos = target.padded_start + win_s + es.rel_pos as u32;
         out.push(AssembledVariant {
             chrom_id: target.chrom_id,
             target_id,
             pos: genomic_pos,
-            ref_allele: es.ref_a,
-            alt_allele: es.alt_a,
+            ref_allele: es.ref_a.clone(),
+            alt_allele: es.alt_a.clone(),
             alt_count: final_alt,
             ref_count_local: scaled_ref.max(es.ref_local),
             alt_fwd: es.alt_fwd,
@@ -1899,6 +2442,9 @@ fn score_candidate_haps_window(
             mapq_sum: (mean_mapq_eff * final_alt as f64).round() as u64,
             haplotype_lod: es.lod_sum,
             is_itd: es.is_itd,
+            diploid_gt_code,
+            diploid_gq,
+            diploid_qual,
         });
     }
     let mut probes = Vec::new();
@@ -1931,12 +2477,13 @@ fn encode_kmer_2bit(seq: &[u8]) -> Option<u64> {
 }
 
 /// Zero-clone in-place backtracking local de Bruijn graph assembler over 2-bit `u64` `(k-1)`-mers
-/// with scaled step budget (`4000.max(ref_hap.len() * 8)`).
+/// with scaled step budget (`4000.max(ref_hap.len() * 8)`), reusing per-worker scratch maps.
 fn assemble_local_dbg(
     ref_hap: &[u8],
     reads: &[(Vec<u8>, Vec<u8>, CompactReadMeta)],
     k: usize,
     min_edge_cnt: usize,
+    scratch: &mut PairHmmScratch,
 ) -> Vec<Vec<u8>> {
     if ref_hap.len() < k + 2 || k > 31 {
         return Vec::new();
@@ -1945,7 +2492,7 @@ fn assemble_local_dbg(
     let node_mask = (1u64 << (2 * node_k)) - 1;
     let k_mask = (1u64 << (2 * k)) - 1;
 
-    let mut kmer_cnt: FxHashMap<u64, u32> = FxHashMap::default();
+    scratch.dbg_kmer_cnt.clear();
     for (seq, _, _) in reads {
         if seq.len() < k {
             continue;
@@ -1962,12 +2509,12 @@ fn assemble_local_dbg(
             cur = ((cur << 2) | (c as u64)) & k_mask;
             valid += 1;
             if valid >= k {
-                *kmer_cnt.entry(cur).or_insert(0) += 1;
+                *scratch.dbg_kmer_cnt.entry(cur).or_insert(0) += 1;
             }
         }
     }
 
-    let mut adj: FxHashMap<u64, [u32; 4]> = FxHashMap::default();
+    scratch.dbg_adj.clear();
     {
         let mut cur = 0u64;
         let mut valid = 0usize;
@@ -1983,18 +2530,26 @@ fn assemble_local_dbg(
             if valid >= k {
                 let node = (cur >> 2) & node_mask;
                 let edge_b = (cur & 3) as usize;
-                let slot = adj.entry(node).or_insert([0; 4]);
+                let slot = scratch.dbg_adj.entry(node).or_insert([0; 4]);
                 slot[edge_b] = slot[edge_b].max(1000);
             }
         }
     }
-    for (km, cnt) in kmer_cnt {
+    let mut non_ref_edges = 0usize;
+    for (&km, &cnt) in &scratch.dbg_kmer_cnt {
         if (cnt as usize) >= min_edge_cnt {
             let node = (km >> 2) & node_mask;
             let edge_b = (km & 3) as usize;
-            let slot = adj.entry(node).or_insert([0; 4]);
+            let slot = scratch.dbg_adj.entry(node).or_insert([0; 4]);
+            if slot[edge_b] == 0 {
+                non_ref_edges += 1;
+            }
             slot[edge_b] = slot[edge_b].max(cnt);
         }
+    }
+    // Zero non-reference branches with >= min_edge_cnt => only `ref_hap` exists in the DBG!
+    if non_ref_edges == 0 {
+        return Vec::new();
     }
 
     let Some(start_node) = encode_kmer_2bit(&ref_hap[..node_k]) else {
@@ -2005,9 +2560,10 @@ fn assemble_local_dbg(
     };
 
     let mut paths: Vec<Vec<u8>> = Vec::new();
-    let mut cur_seq: Vec<u8> = ref_hap[..node_k].to_vec();
-    let mut visited: FxHashSet<u64> = FxHashSet::default();
-    visited.insert(start_node);
+    scratch.dbg_cur_seq.clear();
+    scratch.dbg_cur_seq.extend_from_slice(&ref_hap[..node_k]);
+    scratch.dbg_visited.clear();
+    scratch.dbg_visited.insert(start_node);
 
     let max_len = ref_hap.len() + 180;
     let step_cap = 4000usize.max(ref_hap.len() * 8);
@@ -2074,9 +2630,9 @@ fn assemble_local_dbg(
         max_len,
         step_cap,
         ref_hap,
-        &adj,
-        &mut cur_seq,
-        &mut visited,
+        &scratch.dbg_adj,
+        &mut scratch.dbg_cur_seq,
+        &mut scratch.dbg_visited,
         &mut paths,
         &mut steps,
     );
@@ -2148,7 +2704,44 @@ fn probe_clip_indel_events(
     events
 }
 
+/// Returns `true` if a soft-clip probe is low-complexity (homopolymer or dinucleotide STR)
+/// and therefore prone to spurious repeat matches inside `synthesize_clip_itd_and_del_haplotypes`.
+#[inline]
+fn is_low_complexity_probe(probe: &[u8]) -> bool {
+    let n = probe.len();
+    if n < 8 {
+        return true;
+    }
+    let mut cnt = [0usize; 4];
+    for &b in probe {
+        let c = base_to_2bit(b);
+        if c >= 4 {
+            return true;
+        }
+        cnt[c as usize] += 1;
+    }
+    cnt.sort_unstable();
+    // Single base >= 75% OR top two bases >= 92% with alternating/repetitive dimers
+    if cnt[3] * 4 >= n * 3 {
+        return true;
+    }
+    if (cnt[2] + cnt[3]) * 12 >= n * 11 {
+        let mut p2_eq = 0usize;
+        for i in 2..n {
+            if probe[i] == probe[i - 2] {
+                p2_eq += 1;
+            }
+        }
+        if p2_eq * 4 >= (n - 2) * 3 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Support-ranked soft-clip ITD & large deletion haplotype synthesizer (nearest-hit `find_iter`).
+/// Requires `>=12 bp` non-low-complexity clip probes and `>=2` supporting reads per candidate
+/// haplotype so 1-read repeat/Alu clip artifacts cannot trigger spurious large-deletion calls.
 fn synthesize_clip_itd_and_del_haplotypes(
     ref_hap: &[u8],
     win_s: u32,
@@ -2163,12 +2756,12 @@ fn synthesize_clip_itd_and_del_haplotypes(
                 + (seq.len() - r.left_clip as usize - clip_len))
                 .min(ref_hap.len());
             let probe = &clip_seq[..12.min(clip_seq.len())];
-            if !probe.contains(&b'N') {
+            if !is_low_complexity_probe(probe) {
                 let mut best_hit: Option<(usize, usize)> = None;
                 for hit in memchr::memmem::find_iter(ref_hap, probe) {
                     let d = hit.abs_diff(anchor_end);
-                    let valid = (hit < anchor_end && (15..=180).contains(&(anchor_end - hit)))
-                        || (hit > anchor_end + 10 && hit - anchor_end <= 120);
+                    let valid = (hit < anchor_end && (15..=150).contains(&(anchor_end - hit)))
+                        || (hit > anchor_end + 8 && hit - anchor_end <= 100);
                     if valid && best_hit.is_none_or(|(_, bd)| d < bd) {
                         best_hit = Some((hit, d));
                     }
@@ -2197,14 +2790,14 @@ fn synthesize_clip_itd_and_del_haplotypes(
             let anchor_start = r.local_start.saturating_sub(win_s) as usize;
             if anchor_start < ref_hap.len() {
                 let probe = &clip_seq[clip_len.saturating_sub(12)..];
-                if !probe.contains(&b'N') {
+                if !is_low_complexity_probe(probe) {
                     let mut best_hit: Option<(usize, usize)> = None;
                     for hit in memchr::memmem::find_iter(ref_hap, probe) {
                         let hit_end = hit + probe.len();
                         let d = hit_end.abs_diff(anchor_start);
                         let valid = (hit_end > anchor_start
-                            && (15..=180).contains(&(hit_end - anchor_start)))
-                            || (hit_end + 10 < anchor_start && anchor_start - hit_end <= 120);
+                            && (15..=150).contains(&(hit_end - anchor_start)))
+                            || (hit_end + 8 < anchor_start && anchor_start - hit_end <= 100);
                         if valid && best_hit.is_none_or(|(_, bd)| d < bd) {
                             best_hit = Some((hit_end, d));
                         }
@@ -2229,7 +2822,7 @@ fn synthesize_clip_itd_and_del_haplotypes(
             }
         }
     }
-    let mut ranked: Vec<(Vec<u8>, u32)> = counts.into_iter().collect();
+    let mut ranked: Vec<(Vec<u8>, u32)> = counts.into_iter().filter(|(_, c)| *c >= 2).collect();
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.into_iter().take(4).map(|(h, _)| h).collect()
 }
@@ -2431,18 +3024,36 @@ pub fn pair_hmm_log_lik_banded(
 
     let mut center_shift = approx_h_start as i32;
     if m >= 20 {
-        let mut best_dist = i32::MAX;
-        for &probe_off in &[0usize, m / 2 - 5, m - 11] {
-            let needle = &q[probe_off..probe_off + 11];
-            if q_has_n && memchr::memchr(b'N', needle).is_some() {
-                continue;
+        // O(1) exact-anchor check: if any of the 3 11-bp probes matches `h` directly at
+        // `approx_h_start + probe_off` (distance 0), no `memmem` scan can strictly beat `dist == 0`.
+        let probes = [0usize, m / 2 - 5, m - 11];
+        let mut anchored_at_zero = false;
+        if approx_h_start + m <= n {
+            for &probe_off in &probes {
+                let needle = &q[probe_off..probe_off + 11];
+                if q_has_n && memchr::memchr(b'N', needle).is_some() {
+                    continue;
+                }
+                if needle == &h[approx_h_start + probe_off..approx_h_start + probe_off + 11] {
+                    anchored_at_zero = true;
+                    break;
+                }
             }
-            for pos in memchr::memmem::find_iter(h, needle).take(4) {
-                let cand = pos as i32 - probe_off as i32;
-                let dist = (cand - approx_h_start as i32).abs();
-                if dist < best_dist {
-                    best_dist = dist;
-                    center_shift = cand;
+        }
+        if !anchored_at_zero {
+            let mut best_dist = i32::MAX;
+            for &probe_off in &probes {
+                let needle = &q[probe_off..probe_off + 11];
+                if q_has_n && memchr::memchr(b'N', needle).is_some() {
+                    continue;
+                }
+                for pos in memchr::memmem::find_iter(h, needle).take(4) {
+                    let cand = pos as i32 - probe_off as i32;
+                    let dist = (cand - approx_h_start as i32).abs();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        center_shift = cand;
+                    }
                 }
             }
         }
@@ -3049,11 +3660,11 @@ mod tests {
             cigar: smallvec::smallvec![CigarOp::Match(50), CigarOp::Del(2), CigarOp::Match(50)],
         };
 
-        // Low-MAPQ (<15) paralog read must not trigger active-region buffering.
+        // Low-MAPQ (<12) paralog read must not trigger active-region buffering.
         col.record_event_read_prioritized(
             1,
             500,
-            &mk_aln(99, 12),
+            &mk_aln(99, 10),
             &seq,
             &qual,
             true,
@@ -3276,11 +3887,11 @@ mod tests {
             cigar,
         };
 
-        // 5'-tip 1-bp deletion at q_off=4 (e.g., inline 3-5 bp duplex UMI alignment artifact) -> ignore!
+        // 5'-tip 1-bp deletion at q_off=3 (<4 bp from end) -> ignore!
         col.record_event_read_prioritized(
             1,
             500,
-            &mk(10, smallvec::smallvec![CigarOp::Match(4), CigarOp::Del(1), CigarOp::Match(146)]),
+            &mk(10, smallvec::smallvec![CigarOp::Match(3), CigarOp::Del(1), CigarOp::Match(147)]),
             &seq,
             &qual,
             true,
@@ -3288,11 +3899,11 @@ mod tests {
             None,
             |_| true,
         );
-        // 3'-tip 1-bp insertion at q_off=145 (4 bp from read end) -> ignore!
+        // 3'-tip 1-bp insertion at q_off=146 (3 bp from read end) -> ignore!
         col.record_event_read_prioritized(
             2,
             500,
-            &mk(11, smallvec::smallvec![CigarOp::Match(145), CigarOp::Ins(1), CigarOp::Match(4)]),
+            &mk(11, smallvec::smallvec![CigarOp::Match(146), CigarOp::Ins(1), CigarOp::Match(3)]),
             &seq,
             &qual,
             true,
@@ -3303,7 +3914,28 @@ mod tests {
         assert!(!col.tiles.contains_key(&(10, 0)));
         assert!(!col.tiles.contains_key(&(11, 0)));
 
-        // Interior 1-bp deletion at q_off=70 (>=8 bp from both ends) -> MUST trigger!
+        // Near-end 1-bp deletion at q_off=4 (>=4 bp from both ends) -> MUST trigger!
+        col.record_event_read_prioritized(
+            30,
+            500,
+            &mk(14, smallvec::smallvec![CigarOp::Match(4), CigarOp::Del(1), CigarOp::Match(146)]),
+            &seq,
+            &qual,
+            true,
+            true,
+            None,
+            |_| true,
+        );
+        assert_eq!(col.tiles[&(14, 0)].event_reads, 1);
+
+        // High-BQ 7-bp interior soft-clip (>=6 bp, mean_Q >= 18) -> MUST trigger!
+        let mut clip7_aln = mk(15, smallvec::smallvec![CigarOp::SoftClip(7), CigarOp::Match(143)]);
+        clip7_aln.indels = 0;
+        clip7_aln.left_clip = 7;
+        col.record_event_read_prioritized(31, 500, &clip7_aln, &seq, &qual, true, true, None, |_| true);
+        assert_eq!(col.tiles[&(15, 0)].event_reads, 1);
+
+        // Interior 1-bp deletion at q_off=70 (>=4 bp from both ends) -> MUST trigger!
         col.record_event_read_prioritized(
             3,
             500,
@@ -3371,5 +4003,193 @@ mod tests {
             fcol.arena_dropped_reads > 0,
             "forced-tile supporting REF reads dropped at full arena must increment arena_dropped_reads"
         );
+    }
+
+    #[test]
+    fn test_active_region_zero_eviction_and_deterministic_reservoir_sampling() {
+        let mut col1 = ActiveRegionCollector::default();
+        let mut col2 = ActiveRegionCollector::default();
+        let seq = vec![b'A'; 150];
+        let qual = vec![b'I'; 150];
+        let ev_aln = ReadAlignment {
+            target_id: 7,
+            chrom_id: 0,
+            local_start: 20,
+            genomic_start: 1020,
+            ref_len: 148,
+            is_rc: false,
+            score: 260,
+            second_best_score: 0,
+            decoy_best_score: 0,
+            mapq: 60,
+            mismatches: 0,
+            indels: 1,
+            left_clip: 0,
+            right_clip: 0,
+            cigar: smallvec::smallvec![CigarOp::Match(70), CigarOp::Del(2), CigarOp::Match(80)],
+        };
+        let ref_aln = ReadAlignment {
+            indels: 0,
+            ref_len: 150,
+            cigar: smallvec::smallvec![CigarOp::Match(150)],
+            ..ev_aln.clone()
+        };
+
+        // Feed 500 event reads + 300 supporting REF reads into one saturated high-depth tile
+        for fid in 1..=500u32 {
+            col1.record_event_read_prioritized(fid, 500, &ev_aln, &seq, &qual, true, true, None, |_| true);
+            col2.record_event_read_prioritized(fid, 500, &ev_aln, &seq, &qual, true, true, None, |_| true);
+        }
+        for fid in 501..=800u32 {
+            col1.record_supporting_ref_read(fid, &ref_aln, &seq, &qual, true, true);
+            col2.record_supporting_ref_read(fid, &ref_aln, &seq, &qual, true, true);
+        }
+
+        assert_eq!(col1.arena_evicted_tiles, 0, "default 1 GiB arena must not evict tiles");
+        assert_eq!(col1.arena_dropped_reads, 0, "default 1 GiB arena must not drop reads");
+
+        let buf1 = &col1.tiles[&(7, 0)];
+        let buf2 = &col2.tiles[&(7, 0)];
+        let ev_stored = buf1.reads.iter().filter(|m| m.is_event()).count();
+        let ref_stored = buf1.reads.iter().filter(|m| !m.is_event()).count();
+        assert_eq!(ev_stored, MAX_EVENT_READS_PER_TILE);
+        assert_eq!(ref_stored, MAX_REF_READS_PER_TILE);
+        assert_eq!(buf1.event_reads, 500);
+        assert_eq!(buf1.total_tile_reads, 800);
+
+        // Late reads MUST be represented in the reservoir (not blindly dropped after cap!)
+        let late_ev = buf1.reads.iter().filter(|m| m.is_event() && m.frag_id > 300).count();
+        let late_ref = buf1.reads.iter().filter(|m| !m.is_event() && m.frag_id > 650).count();
+        assert!(late_ev > 20, "expected late event reads sampled into reservoir, got {late_ev}");
+        assert!(late_ref > 15, "expected late REF reads sampled into reservoir, got {late_ref}");
+
+        // Reservoir sampling must be 100% deterministic across runs
+        let fids1: Vec<u32> = buf1.reads.iter().map(|m| m.frag_id).collect();
+        let fids2: Vec<u32> = buf2.reads.iter().map(|m| m.frag_id).collect();
+        assert_eq!(fids1, fids2, "reservoir sampling must be bit-deterministic");
+    }
+
+    #[test]
+    fn test_large_del_clip_span_recovery_and_gc_exon_clip_preservation() {
+        // 1. GC-rich coding exon clip (75% C over 12 bp) must NOT be discarded as NovaSeq poly-C,
+        //    whereas true >=85% poly-G/poly-C dark-cycle tails still trigger rejection.
+        assert!(!is_adapter_or_polyg_clip(b"GCCCCAGCCCGC"));
+        assert!(is_adapter_or_polyg_clip(b"GGGGGGGGGGGG"));
+        assert!(is_adapter_or_polyg_clip(b"CCCCCCCCCCGC"));
+
+        // 2. Build a 400 bp non-repetitive reference and a 36 bp deletion haplotype at offset 180..216.
+        let mut ref_hap = Vec::with_capacity(400);
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        for _ in 0..400 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ref_hap.push(b"ACGT"[((state >> 60) & 3) as usize]);
+        }
+        let del_s = 180usize;
+        let del_e = 216usize; // 36 bp deletion (> KS_BAND=24)
+        let mut del_hap = Vec::with_capacity(ref_hap.len() - 36);
+        del_hap.extend_from_slice(&ref_hap[..del_s]);
+        del_hap.extend_from_slice(&ref_hap[del_e..]);
+
+        // Soft-clipped ALT reads crossing the 36 bp deletion with only 22 bp clipped (< 36 bp del_len!):
+        // previously dropped by `frag_span_e + 2 < edit_end`!
+        let mut unpacked: Vec<(Vec<u8>, Vec<u8>, CompactReadMeta)> = Vec::new();
+        for fid in 1..=5u32 {
+            // Left-anchored read: 100 bp left of del_s + 22 bp right-clip from del_e..del_e+22
+            let mut rseq = Vec::with_capacity(122);
+            rseq.extend_from_slice(&ref_hap[del_s - 100..del_s]);
+            rseq.extend_from_slice(&ref_hap[del_e..del_e + 22]);
+            let qual = vec![35u8; rseq.len()];
+            unpacked.push((
+                rseq,
+                qual,
+                CompactReadMeta {
+                    local_start: (del_s - 100) as u32,
+                    arena_off: 0,
+                    frag_id: fid,
+                    seq_len: 122,
+                    left_clip: 0,
+                    right_clip: 22,
+                    tile_idx: 0,
+                    mapq: 40,
+                    flags: 0b1100 | ((fid & 1) as u8),
+                },
+            ));
+        }
+        // Unclipped REF reads spanning the deletion + far-away non-overlapping reads (exercise O(1) span skip!)
+        for fid in 10..=20u32 {
+            let rseq = ref_hap[del_s - 50..del_e + 50].to_vec();
+            let qual = vec![35u8; rseq.len()];
+            unpacked.push((
+                rseq,
+                qual,
+                CompactReadMeta {
+                    local_start: (del_s - 50) as u32,
+                    arena_off: 0,
+                    frag_id: fid,
+                    seq_len: 136,
+                    left_clip: 0,
+                    right_clip: 0,
+                    tile_idx: 0,
+                    mapq: 60,
+                    flags: 0b0100,
+                },
+            ));
+        }
+        for fid in 30..=34u32 {
+            let rseq = ref_hap[0..100].to_vec();
+            let qual = vec![35u8; rseq.len()];
+            unpacked.push((
+                rseq,
+                qual,
+                CompactReadMeta {
+                    local_start: 0,
+                    arena_off: 0,
+                    frag_id: fid,
+                    seq_len: 100,
+                    left_clip: 0,
+                    right_clip: 0,
+                    tile_idx: 0,
+                    mapq: 60,
+                    flags: 0b0100,
+                },
+            ));
+        }
+
+        let target = crate::index::TargetRecord {
+            gene_name: crate::index::StrRef { offset: 0, len: 0 },
+            seq_offset: 0,
+            depth_offset: 0,
+            chrom_id: 0,
+            padded_start: 1000,
+            padded_end: 1399,
+            core_start: 1000,
+            core_end: 1399,
+            seq_len: 400,
+            core_bp: 400,
+            gc_x1000: 500,
+            flags: 0,
+        };
+        let scales = FxHashMap::default();
+        let mut scratch = PairHmmScratch::new();
+        let (vars, _) = score_candidate_haps_window(
+            &target,
+            0,
+            0,
+            400,
+            &ref_hap,
+            &[del_hap],
+            &scales,
+            &unpacked,
+            2,
+            false,
+            None,
+            &mut scratch,
+        );
+        let del_v = vars
+            .iter()
+            .find(|v| v.ref_allele.len() == 37 && v.alt_allele.len() == 1)
+            .expect("36 bp deletion must be recovered from 22 bp soft-clipped reads");
+        assert_eq!(del_v.alt_count, 5, "all 5 soft-clipped spanning reads must be counted");
+        assert!(del_v.ref_count_local >= 10, "spanning REF reads must be counted, got {}", del_v.ref_count_local);
     }
 }

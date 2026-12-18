@@ -1787,3 +1787,444 @@ fn test_audit_regressions_n_mask_mane_short_mate_msi_sync_priors_tmb() {
     let tmb_s = std::fs::read_to_string(&tmb_path).unwrap();
     assert!(tmb_s.contains("\tNA\tNA\tNA\tNA"), "Expected NA for germline TMB:\n{tmb_s}");
 }
+
+#[test]
+fn test_accuracy_sprint_diploid_compound_het_overlap_collapse_and_low_vaf_somatic() {
+    use spurfowl_core::compare::{run_paired_somatic, PairedSomaticConfig, SomaticClass};
+    use spurfowl_core::seq::revcomp;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Build synthetic 2-target chromosome:
+    //    - Target 0 (1200..1800): dinucleotide CA STR `(CA)8` at 1-based 1501..=1516 for compound-het 1/2 (-2bp del + +2bp ins)
+    //    - Target 1 (2400..3000): phased 6-bp del at 2650 + adjacent SNV 3 bp downstream, PLUS clean positions for overlap & low-VAF somatic tests
+    let mut chr1 = gen_dna(42_424, 4_000);
+    // Clean non-repetitive flanking around STR at 0-based 1500..1516
+    chr1[1498..1500].copy_from_slice(b"GT");
+    chr1[1500..1516].copy_from_slice(b"CACACACACACACACA");
+    chr1[1516..1518].copy_from_slice(b"TG");
+
+    let sidx = dir.path().join("acc_sprint.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &[
+            TargetIntervalInput {
+                chrom: "chr1".into(),
+                start_1based: 1200,
+                end_1based: 1800,
+                gene_name: "STRG".into(),
+            },
+            TargetIntervalInput {
+                chrom: "chr1".into(),
+                start_1based: 2400,
+                end_1based: 3000,
+                gene_name: "SOMG".into(),
+            },
+        ],
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    // --- Part A: Diploid (h1, h2) compound-het `1/2` STR indel + phased SNV+indel ---
+    let mut hap1 = chr1.clone();
+    hap1.drain(1500..1502); // -2 bp (CA del)
+    let mut hap2 = chr1.clone();
+    hap2.splice(1500..1500, b"CA".iter().copied()); // +2 bp (CA ins)
+
+    // Phased 6-bp deletion at 0-based 2650..2656 + SNV 3 bp downstream (orig 0-based 2659 => 1-based 2660)
+    let mut hap_phased = chr1.clone();
+    let snv_ref = hap_phased[2659];
+    let snv_alt = if snv_ref == b'A' { b'G' } else { b'A' };
+    hap_phased[2659] = snv_alt;
+    hap_phased.drain(2650..2656);
+
+    let g_r1 = dir.path().join("germ_r1.fq");
+    let g_r2 = dir.path().join("germ_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&g_r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&g_r2).unwrap());
+        // 50% hap1 (-2bp) + 50% hap2 (+2bp) -> 0% REF compound-het `1/2`!
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "H1", &hap1, 1370, 1530, 30, 110, 180, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "H2", &hap2, 1375, 1535, 30, 110, 180, None);
+        // 50% REF + 50% phased (6-bp del + adjacent SNV) on Target 1
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "PR", &chr1, 2520, 2680, 30, 110, 180, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "PA", &hap_phased, 2525, 2685, 30, 110, 180, None);
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    let g_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: g_r1,
+            r2: Some(g_r2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let g_calls = call_variants(
+        &idx,
+        &g_prof,
+        None,
+        None,
+        None,
+        &VariantCallConfig::for_mode(CallingMode::Germline),
+    );
+    let str_del = g_calls
+        .iter()
+        .find(|c| c.is_pass() && c.var_type == "DEL" && (1495..=1518).contains(&c.pos))
+        .unwrap_or_else(|| panic!("Expected PASS compound-het STR DEL in {g_calls:?}"));
+    let str_ins = g_calls
+        .iter()
+        .find(|c| c.is_pass() && c.var_type == "INS" && (1495..=1518).contains(&c.pos))
+        .unwrap_or_else(|| panic!("Expected PASS compound-het STR INS in {g_calls:?}"));
+    assert_eq!(str_del.genotype, "1/2", "STR DEL must be genotyped 1/2 compound-het");
+    assert_eq!(str_ins.genotype, "1/2", "STR INS must be genotyped 1/2 compound-het");
+
+    assert!(
+        g_calls.iter().any(|c| c.is_pass() && c.var_type == "DEL" && (2645..=2656).contains(&c.pos)),
+        "Expected PASS 6-bp deletion in phased haplotype: {g_calls:?}"
+    );
+    assert!(
+        g_calls.iter().any(|c| c.is_pass() && c.var_type == "SNV" && c.pos == 2660 && c.alt_allele.as_bytes()[0] == snv_alt),
+        "Expected PASS phased SNV adjacent to 6-bp del at chr1:2660: {g_calls:?}"
+    );
+
+    // --- Part B: Overlapping R1/R2 mate collapse (agreement counts once; high-Q disagreement discarded) ---
+    let pos_agree_0 = 2600usize; // 1-based 2601
+    let pos_disagree_0 = 2640usize; // 1-based 2641
+    let alt_agree = if chr1[pos_agree_0] == b'C' { b'T' } else { b'C' };
+    let alt_disagree = if chr1[pos_disagree_0] == b'G' { b'A' } else { b'G' };
+    let ov_r1 = dir.path().join("ov_r1.fq");
+    let ov_r2 = dir.path().join("ov_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&ov_r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&ov_r2).unwrap());
+        // 20 fully overlapping 120-bp fragments spanning [2560..2680)
+        for i in 0..20usize {
+            let start = 2555 + (i % 5);
+            let mut s1 = chr1[start..start + 120].to_vec();
+            let mut s2_fwd = chr1[start..start + 120].to_vec();
+            // Both mates carry ALT at pos_agree_0 (R1 Q=38, R2 Q=30)
+            s1[pos_agree_0 - start] = alt_agree;
+            s2_fwd[pos_agree_0 - start] = alt_agree;
+            // Mates DISAGREE at pos_disagree_0 (R1 Q=38 ALT vs R2 Q=24 REF, both >= min_bq=20!)
+            s1[pos_disagree_0 - start] = alt_disagree;
+            let q1 = vec![b'G'; 120]; // Phred 38
+            let mut q2_fwd = vec![b'?'; 120]; // Phred 30
+            q2_fwd[pos_disagree_0 - start] = b'9'; // Phred 24 (>= 20)
+            let s2 = revcomp(&s2_fwd);
+            let q2: Vec<u8> = q2_fwd.into_iter().rev().collect();
+            writeln!(
+                w1,
+                "@OV_{i}/1\n{}\n+\n{}",
+                std::str::from_utf8(&s1).unwrap(),
+                std::str::from_utf8(&q1).unwrap()
+            )
+            .unwrap();
+            writeln!(
+                w2,
+                "@OV_{i}/2\n{}\n+\n{}",
+                std::str::from_utf8(&s2).unwrap(),
+                std::str::from_utf8(&q2).unwrap()
+            )
+            .unwrap();
+        }
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+    let ov_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: ov_r1,
+            r2: Some(ov_r2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ov_prof.depth_at(&idx, 0, (pos_agree_0 + 1) as u32),
+        20,
+        "Overlapping R1/R2 agreement must count ONCE per fragment (20, not 40)"
+    );
+    let ov_calls = call_variants(
+        &idx,
+        &ov_prof,
+        None,
+        None,
+        None,
+        &VariantCallConfig::for_mode(CallingMode::Germline),
+    );
+    let c_agree = ov_calls
+        .iter()
+        .find(|c| c.pos == (pos_agree_0 + 1) as u32 && c.is_pass())
+        .expect("Expected PASS SNV at overlapping R1/R2 agreed site");
+    assert_eq!(c_agree.alt_cnt, 20, "Agreed overlap ALT count must be 20, not 40");
+    assert!(c_agree.mean_bq >= 37.0, "Agreed overlap must keep max(Q1, Q2)=38, got {}", c_agree.mean_bq);
+    assert!(
+        !ov_calls.iter().any(|c| c.pos == (pos_disagree_0 + 1) as u32),
+        "High-Q R1/R2 disagreement (Q38 vs Q24) must be discarded with 0 false calls: {ov_calls:?}"
+    );
+
+    // --- Part C: Somatic 4% VAF SNV & 5.5% VAF indel recovery + 1-stray-read at 150x normal NOT falsely vetoed ---
+    let low_snv_0 = 2580usize; // 1-based 2581
+    let low_snv_alt = if chr1[low_snv_0] == b'A' { b'T' } else { b'A' };
+    let mut tum_low_snv = chr1.clone();
+    tum_low_snv[low_snv_0] = low_snv_alt;
+    let mut tum_low_del = chr1.clone();
+    tum_low_del.drain(2720..2726); // 6-bp somatic del at ~2720
+
+    let som_t1 = dir.path().join("som_t1.fq");
+    let som_t2 = dir.path().join("som_t2.fq");
+    let som_n1 = dir.path().join("som_n1.fq");
+    let som_n2 = dir.path().join("som_n2.fq");
+    {
+        let mut tw1 = BufWriter::new(File::create(&som_t1).unwrap());
+        let mut tw2 = BufWriter::new(File::create(&som_t2).unwrap());
+        // ~170x local tumor depth across [2580..2726]:
+        // - 7 pairs (~4.0% VAF) carrying low-VAF somatic SNV at chr1:2581
+        // - 9 pairs (~5.1% VAF) carrying somatic 6-bp del at chr1:2720
+        emit_uniform_pe_coverage(&mut tw1, &mut tw2, "TREF", &chr1, 2460, 2660, 280, 110, 240, None);
+        emit_uniform_pe_coverage(&mut tw1, &mut tw2, "TSNV", &tum_low_snv, 2500, 2560, 7, 110, 240, None);
+        emit_uniform_pe_coverage(&mut tw1, &mut tw2, "TDEL", &tum_low_del, 2640, 2700, 9, 110, 240, None);
+        tw1.flush().unwrap();
+        tw2.flush().unwrap();
+
+        let mut nw1 = BufWriter::new(File::create(&som_n1).unwrap());
+        let mut nw2 = BufWriter::new(File::create(&som_n2).unwrap());
+        // ~155x local matched normal depth with 1 stray del read (normal VAF ~0.65% <= 1.5%)
+        emit_uniform_pe_coverage(&mut nw1, &mut nw2, "NREF", &chr1, 2460, 2660, 260, 110, 240, None);
+        emit_uniform_pe_coverage(&mut nw1, &mut nw2, "NSTRAY", &tum_low_del, 2665, 2675, 1, 110, 240, None);
+        nw1.flush().unwrap();
+        nw2.flush().unwrap();
+    }
+
+    let t_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: som_t1,
+            r2: Some(som_t2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+    let n_prof = run_single_pass_profile(
+        &idx,
+        None,
+        None,
+        &ProfileConfig {
+            r1: som_n1,
+            r2: Some(som_n2),
+            dedup: false,
+            adapter_trim: false,
+            keep_singletons: true,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+
+    let paired = run_paired_somatic(
+        &idx,
+        "TUM",
+        &t_prof,
+        "NORM",
+        &n_prof,
+        None,
+        None,
+        None,
+        &PairedSomaticConfig::default(),
+    );
+
+    let som_snv = paired
+        .variants
+        .iter()
+        .find(|v| v.base.pos == (low_snv_0 + 1) as u32 && v.base.var_type == "SNV")
+        .unwrap_or_else(|| panic!("Expected low-VAF somatic SNV at chr1:2581: {:?}", paired.variants));
+    assert_eq!(
+        som_snv.somatic_class,
+        SomaticClass::Somatic,
+        "4% VAF somatic SNV must be called Somatic (vaf={:.4}, tlod={:.2}, filters={:?})",
+        som_snv.base.vaf,
+        som_snv.tlod,
+        som_snv.base.filters
+    );
+    assert!(
+        som_snv.base.vaf >= 0.03 && som_snv.base.vaf < 0.05,
+        "Expected 3-5% low VAF, got {:.4}",
+        som_snv.base.vaf
+    );
+
+    let som_del = paired
+        .variants
+        .iter()
+        .find(|v| v.base.var_type == "DEL" && (2715..=2725).contains(&v.base.pos))
+        .unwrap_or_else(|| panic!("Expected low-VAF somatic 6-bp DEL near chr1:2720: {:?}", paired.variants));
+    assert_eq!(
+        som_del.somatic_class,
+        SomaticClass::Somatic,
+        "Strong somatic DEL with 1 stray hint read in ~155x normal must be Somatic (n_alt={}, n_dp={}, vaf={:.4}, tlod={:.2}, filters={:?})",
+        som_del.normal_alt,
+        som_del.normal_dp,
+        som_del.base.vaf,
+        som_del.tlod,
+        som_del.base.filters
+    );
+    assert!(
+        som_del.normal_dp >= 80 && som_del.normal_alt == 1,
+        "Expected deep normal (>=80x) with exactly 1 stray indel read, got {}/{}",
+        som_del.normal_alt,
+        som_del.normal_dp
+    );
+}
+
+#[test]
+fn test_tumor_only_gnomad_indel_filtered_and_excluded_from_tmb() {
+    use spurfowl_core::biomarkers::compute_tmb;
+    use spurfowl_core::sann::{bind_sann_to_sidx, build_gann_from_files, BuildDbConfig, MmapAnn};
+
+    let dir = tempdir().unwrap();
+    let chr1 = gen_dna(55_123, 4_000);
+
+    // Plant TWO 6-bp deletions inside core target [1200..2200]:
+    //  1) Germline 6-bp del at 0-based 1500..1506 (1-based anchor pos 1500, present in gnomAD VCF at AF=0.05)
+    //  2) Novel somatic 6-bp del at 0-based 1850..1856 (NOT in gnomAD)
+    let mut hap_germ_del = chr1.clone();
+    hap_germ_del.drain(1500..1506);
+    let mut hap_som_del = chr1.clone();
+    hap_som_del.drain(1850..1856);
+
+    let sidx = dir.path().join("gnomad_indel.sidx");
+    build_index_from_memory(
+        &[("chr1".to_owned(), chr1.clone())],
+        &[TargetIntervalInput {
+            chrom: "chr1".into(),
+            start_1based: 1200,
+            end_1based: 2200,
+            gene_name: "GINDEL".into(),
+        }],
+        &sidx,
+        &IndexBuildConfig {
+            minimizer_k: 17,
+            enable_decoys: false,
+            ..IndexBuildConfig::default()
+        },
+    )
+    .unwrap();
+    let idx = MmapIndex::open(&sidx).unwrap();
+
+    // Write gnomAD VCF with the exact germline 6-bp deletion (left-aligned anchor at 1-based 1500) + 1 SNP
+    let germ_ref = std::str::from_utf8(&chr1[1499..1506]).unwrap(); // 7 bp (anchor + 6 deleted bases)
+    let germ_alt = std::str::from_utf8(&chr1[1499..1500]).unwrap(); // 1 bp anchor
+    let snp_ref = chr1[1299] as char;
+    let snp_alt = if snp_ref == 'A' { 'G' } else { 'A' };
+    let gnomad_vcf = dir.path().join("gnomad.vcf");
+    {
+        let mut w = BufWriter::new(File::create(&gnomad_vcf).unwrap());
+        writeln!(w, "##fileformat=VCFv4.2").unwrap();
+        writeln!(w, "##INFO=<ID=AF_popmax,Number=A,Type=Float,Description=\"Popmax AF\">").unwrap();
+        writeln!(w, "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO").unwrap();
+        writeln!(w, "chr1\t1300\t.\t{snp_ref}\t{snp_alt}\t.\tPASS\tAF_popmax=0.25").unwrap();
+        writeln!(w, "chr1\t1500\t.\t{germ_ref}\t{germ_alt}\t.\tPASS\tAF_popmax=0.05").unwrap();
+        w.flush().unwrap();
+    }
+
+    let gann_path = dir.path().join("gnomad_indel.gann");
+    let stats = build_gann_from_files(
+        &gann_path,
+        &BuildDbConfig {
+            sidx_path: Some(sidx.clone()),
+            gnomad_path: Some(gnomad_vcf),
+            ..BuildDbConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stats.num_gnomad_snps, 1);
+    assert_eq!(stats.num_gnomad_indels, 1, "Expected 1 gnomAD indel indexed in .gann");
+
+    let ann = MmapAnn::open(&gann_path).unwrap();
+    assert_eq!(ann.summary().num_gnomad_indels, 1);
+    let binding = bind_sann_to_sidx(&ann, &idx);
+
+    let r1 = dir.path().join("tum_r1.fq");
+    let r2 = dir.path().join("tum_r2.fq");
+    {
+        let mut w1 = BufWriter::new(File::create(&r1).unwrap());
+        let mut w2 = BufWriter::new(File::create(&r2).unwrap());
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "R1", &chr1, 1360, 1520, 30, 110, 190, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "G1", &hap_germ_del, 1365, 1525, 30, 110, 190, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "R2", &chr1, 1710, 1870, 30, 110, 190, None);
+        emit_uniform_pe_coverage(&mut w1, &mut w2, "S2", &hap_som_del, 1715, 1875, 30, 110, 190, None);
+        w1.flush().unwrap();
+        w2.flush().unwrap();
+    }
+
+    let prof = run_single_pass_profile(
+        &idx,
+        Some(&ann),
+        Some(&binding),
+        &ProfileConfig {
+            r1,
+            r2: Some(r2),
+            dedup: false,
+            adapter_trim: false,
+            ..ProfileConfig::default()
+        },
+    )
+    .unwrap();
+
+    let calls = call_variants(
+        &idx,
+        &prof,
+        Some(&ann),
+        Some(&binding),
+        None,
+        &VariantCallConfig::for_mode(CallingMode::TumorOnly),
+    );
+    let germ_call = calls
+        .iter()
+        .find(|c| c.var_type == "DEL" && (1495..=1506).contains(&c.pos))
+        .unwrap_or_else(|| panic!("Expected germline DEL call near chr1:1500: {calls:?}"));
+    assert!(
+        germ_call.filters.contains(&"GERMLINE_GNOMAD"),
+        "Germline gnomAD indel must be tagged GERMLINE_GNOMAD (af={}, filters={:?})",
+        germ_call.gnomad_af,
+        germ_call.filters
+    );
+    assert!(germ_call.gnomad_af >= 0.04, "Expected gnomAD AF ~0.05, got {}", germ_call.gnomad_af);
+
+    let som_call = calls
+        .iter()
+        .find(|c| c.var_type == "DEL" && (1845..=1856).contains(&c.pos))
+        .unwrap_or_else(|| panic!("Expected novel somatic DEL call near chr1:1850: {calls:?}"));
+    assert!(
+        som_call.is_pass(),
+        "Novel somatic DEL not in gnomAD must PASS, got filters={:?}",
+        som_call.filters
+    );
+    assert_eq!(som_call.gnomad_af, 0.0);
+
+    let tmb = compute_tmb(&idx, &prof, None, &calls, 20, 10);
+    assert_eq!(
+        tmb.pass_somatic_total, 1,
+        "Only the novel somatic indel should count toward tumor-only TMB (germline gnomAD indel excluded), got {}",
+        tmb.pass_somatic_total
+    );
+}

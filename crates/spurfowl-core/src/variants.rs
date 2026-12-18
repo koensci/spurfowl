@@ -98,7 +98,7 @@ impl Default for VariantCallConfig {
             mode: CallingMode::Germline,
             min_dp: 10,
             min_alt: 3,
-            min_vaf: 0.05,
+            min_vaf: 0.03,
             min_bq: 20.0,
             min_mapq: 35.0,
             min_qual: 20.0,
@@ -286,7 +286,7 @@ pub(crate) fn compute_somatic_qual_with_eps(
     if raw_vaf <= p_err {
         return 0.0;
     }
-    let scale = 1.0 / (1.0 + 0.005 * (dp as f64 - 1.0).max(0.0));
+    let scale = 1.0 / (1.0 + 0.0025 * (dp as f64 - 1.0).max(0.0));
     let r = (ref_cnt as f64) * scale;
     let a = (alt_cnt as f64) * scale;
     let p_alt = (raw_vaf * (1.0 - eps) + (1.0 - raw_vaf) * p_err).clamp(1e-6, 1.0 - 1e-6);
@@ -422,16 +422,27 @@ pub fn call_variants(
         cfg.min_vaf
     };
 
-    // Collect germline MNV constituent SNPs into a lookup map so Loop 2 emits standard biallelic
-    // SNVs (matching GIAB/GATK/DeepVariant representation) with zero duplicate VCF records.
+    // Collect germline MNV constituent SNPs AND active-region Pair-HMM phased/clustered SNVs
+    // into a lookup map so Loop 2 emits standard biallelic SNVs with zero duplicate VCF records.
     let mut assembled_mnv_snvs: FxHashMap<(u32, u32, u8), &AssembledVariant> = FxHashMap::default();
     // Pre-sum total assembled non-SNV ALT counts per `(chrom_id, pos)` for accurate multi-allelic `ref_cnt`.
     let mut total_assembled_at_pos: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     for av in &profile.assembled_variants {
-        if av.ref_allele.len() == 1 && av.alt_allele.len() == 1 {
+        if av.ref_allele.contains(&b'N') || av.alt_allele.contains(&b'N') {
             continue;
         }
-        if av.ref_allele.contains(&b'N') || av.alt_allele.contains(&b'N') {
+        if av.ref_allele.len() == 1 && av.alt_allele.len() == 1 {
+            let a2b = base_to_2bit(av.alt_allele[0]);
+            if a2b < 4 && av.ref_allele[0] != av.alt_allele[0] {
+                assembled_mnv_snvs
+                    .entry((av.chrom_id, av.pos, a2b))
+                    .and_modify(|prev| {
+                        if av.alt_count > prev.alt_count {
+                            *prev = av;
+                        }
+                    })
+                    .or_insert(av);
+            }
             continue;
         }
         let is_mnv = av.ref_allele.len() == av.alt_allele.len() && av.ref_allele.len() > 1;
@@ -534,7 +545,27 @@ pub fn call_variants(
         let non_this_cnt = dp.saturating_sub(av.alt_count);
         let (gt, gq, pl, mut qual) = match cfg.mode {
             CallingMode::Germline => {
-                compute_diploid_gt(gt_non_this, av.alt_count, mean_bq, gnomad_af)
+                let (mut g, mut gq_v, pl_v, mut q_v) =
+                    compute_diploid_gt(gt_non_this, av.alt_count, mean_bq, gnomad_af);
+                // Incorporate full diploid `(h1, h2)` Pair-HMM genotype posteriors:
+                // - Cleanly emit `1/2` compound-het calls at multi-allelic STR / indel loci!
+                // - Confirm `1/1` when Pair-HMM rules out REF fragments.
+                if av.diploid_gt_code == 3 && av.diploid_qual >= 15.0 {
+                    g = "1/2";
+                    gq_v = gq_v.max(av.diploid_gq as u32);
+                    q_v = q_v.max(av.diploid_qual as f64);
+                } else if av.diploid_gt_code == 2
+                    && av.diploid_gq >= 15
+                    && av.ref_count_local <= 2
+                    && g == "0/1"
+                {
+                    g = "1/1";
+                    gq_v = gq_v.max(av.diploid_gq as u32);
+                    q_v = q_v.max(av.diploid_qual as f64);
+                } else if av.diploid_gt_code > 0 && g != "0/0" {
+                    q_v = q_v.max(av.diploid_qual as f64);
+                }
+                (g, gq_v, pl_v, q_v)
             }
             CallingMode::TumorOnly | CallingMode::PairedSomatic => {
                 // Calibrated somatic quality: overdispersion-dampened binomial LLR (incorporating
@@ -602,13 +633,29 @@ pub fn call_variants(
         if qual < cfg.min_qual {
             filters.push("LOW_QUAL");
         }
-        if mean_bq < cfg.min_bq {
+        if mean_bq < cfg.min_bq
+            || (cfg.mode != CallingMode::Germline && hotspot_flags == 0 && vaf < 0.08 && mean_bq < 25.0)
+        {
             filters.push("LOW_BQ");
         }
-        if mean_mapq < cfg.min_mapq {
+        let indel_len = av.ref_allele.len().abs_diff(av.alt_allele.len());
+        // Reads soft-clipped across large (>=22 bp, approaching/exceeding Gotoh KS_BAND=24)
+        // indels/ITDs naturally take a linear alignment score fraction penalty in `compute_mapq`
+        // even at unique (`as2==0`) loci; accept MAPQ >= 30.0 (and skip `PARALOG_MAPQ_SKEW`)
+        // when Pair-HMM support is strong (`alt >= 3`, `QUAL >= 50`).
+        let large_indel_mapq_ok =
+            indel_len >= 22 && av.alt_count >= 3 && qual >= 50.0 && mean_mapq >= 30.0;
+        if !large_indel_mapq_ok
+            && (mean_mapq < cfg.min_mapq
+                || (cfg.mode != CallingMode::Germline
+                    && hotspot_flags == 0
+                    && vaf < 0.08
+                    && mean_mapq < 42.0))
+        {
             filters.push("LOW_MAPQ");
         }
         if hotspot_flags == 0
+            && !large_indel_mapq_ok
             && ((cfg.mode == CallingMode::Germline && mean_mapq < 48.0 && vaf < 0.35)
                 || (cfg.mode != CallingMode::Germline && mean_mapq < 42.0 && vaf < 0.25))
         {
@@ -630,11 +677,18 @@ pub fn call_variants(
                 filters.push(of);
             }
         }
-        if strand_p < cfg.strand_bias_p && av.alt_fwd.min(av.alt_rev) == 0 && av.alt_count >= 5 {
+        if (strand_p < cfg.strand_bias_p && av.alt_fwd.min(av.alt_rev) == 0 && av.alt_count >= 5)
+            || (cfg.mode != CallingMode::Germline
+                && hotspot_flags == 0
+                && vaf < 0.08
+                && av.alt_count >= 4
+                && av.alt_fwd.min(av.alt_rev) == 0
+                && strand_p < 0.05)
+        {
             filters.push("STRAND_BIAS");
         }
         if (var_type == "INS" || var_type == "DEL")
-            && av.ref_allele.len().abs_diff(av.alt_allele.len()) <= 24
+            && av.ref_allele.len().abs_diff(av.alt_allele.len()) <= 60
             && hotspot_flags == 0
         {
             let t = &idx.targets()[av.target_id as usize];
@@ -647,12 +701,29 @@ pub fn call_variants(
                 let stut_qual = compute_repeat_stutter_qual(non_this_cnt, av.alt_count, eps_stutter);
                 let is_germ = cfg.mode == CallingMode::Germline;
                 let is_1bp_indel = av.ref_allele.len().abs_diff(av.alt_allele.len()) == 1;
-                // Protect clean germline diploid indels: 1-bp homopolymer indels require VAF >= 0.30,
-                // while >=2-bp STR indels (stronger capture/clipping ref-bias) require VAF >= 0.22.
+                // Protect clean germline diploid indels:
+                // - High-VAF calls (1-bp >= 0.30, >=2-bp >= 0.22), OR
+                // - Mild capture ref-bias het indels with bidirectional strand support AND real
+                //   stutter-aware evidence (`stut_qual >= 14.0`, VAF >= 0.24 for 1-bp HPs / >= 0.20
+                //   for >=2-bp STRs — never using stutter-blind Pair-HMM `diploid_qual` to bypass
+                //   homopolymer PCR slippage!), OR
+                // - Confirmed diploid compound-het (`1/2`) STR indels with balanced VAF >= 0.22 and
+                //   stutter-aware evidence.
                 // Somatic mode never bypasses repeat-stutter filtering!
+                let bidir_strong = av.alt_count >= 4
+                    && av.alt_fwd > 0
+                    && av.alt_rev > 0
+                    && qual >= 25.0;
                 let protected_germ = is_germ
-                    && av.alt_count >= 3
-                    && ((is_1bp_indel && vaf >= 0.30) || (!is_1bp_indel && vaf >= 0.22));
+                    && ((av.alt_count >= 3
+                        && ((is_1bp_indel && vaf >= 0.30) || (!is_1bp_indel && vaf >= 0.22)))
+                        || (bidir_strong
+                            && stut_qual >= 14.0
+                            && ((is_1bp_indel && vaf >= 0.24) || (!is_1bp_indel && vaf >= 0.20)))
+                        || (gt == "1/2"
+                            && bidir_strong
+                            && vaf >= 0.22
+                            && (!is_1bp_indel || stut_qual >= 14.0 || vaf >= 0.30)));
                 let stut_thresh = if is_germ { 18.0 } else { 20.0 };
                 if !protected_germ && stut_qual < stut_thresh {
                     filters.push("HOMOPOLYMER_INDEL");
@@ -784,16 +855,25 @@ pub fn call_variants(
             }
         }
 
-        // Use Pair-HMM haplotype-realigned counts ONLY when decomposing a phased germline MNV
-        // whose constituent SNP was completely missed in raw pileup (preserves exact pileup
-        // per-base BQ, READ_END_BIAS, and CLIP_ARTIFACT filtering for all standard SNVs!).
-        let use_asm = obs_opt.is_none()
-            && asm_opt.is_some_and(|av| {
-                av.alt_count >= cfg.min_alt.max(4)
-                    && av.mapq_sum >= (av.alt_count as u64) * 50
-                    && av.alt_fwd > 0
-                    && av.alt_rev > 0
-            });
+        // Use Pair-HMM haplotype-realigned counts when:
+        // (a) decomposing a germline MNV or active-region phased/clustered SNV completely missed
+        //     in raw linear pileup (`obs_opt.is_none()`), OR
+        // (b) rescuing an SNV adjacent to a passing indel (`near_passing_indel`) where linear
+        //     alignment clipped/under-counted reads (`av.alt_count > obs_cnt`) with clean strand
+        //     balance and high MAPQ!
+        let obs_cnt = obs_opt.map(|o| o.total()).unwrap_or(0);
+        let use_asm = asm_opt.is_some_and(|av| {
+            let mapq_ok_strict = av.mapq_sum >= (av.alt_count as u64) * 50;
+            let mapq_ok_near = av.mapq_sum >= (av.alt_count as u64) * 45;
+            let bidir = av.alt_fwd > 0 && av.alt_rev > 0;
+            if obs_opt.is_none() {
+                av.alt_count >= cfg.min_alt.max(4) && mapq_ok_strict && bidir
+            } else if near_passing_indel {
+                av.alt_count > obs_cnt && av.alt_count >= cfg.min_alt.max(3) && mapq_ok_near && bidir
+            } else {
+                false
+            }
+        });
 
         let (
             alt_cnt,
@@ -944,10 +1024,14 @@ pub fn call_variants(
         if qual < cfg.min_qual {
             filters.push("LOW_QUAL");
         }
-        if mean_bq < cfg.min_bq {
+        if mean_bq < cfg.min_bq
+            || (cfg.mode != CallingMode::Germline && hotspot_flags == 0 && vaf < 0.08 && mean_bq < 25.0)
+        {
             filters.push("LOW_BQ");
         }
-        if mean_mapq < cfg.min_mapq {
+        if mean_mapq < cfg.min_mapq
+            || (cfg.mode != CallingMode::Germline && hotspot_flags == 0 && vaf < 0.08 && mean_mapq < 42.0)
+        {
             filters.push("LOW_MAPQ");
         }
         if hotspot_flags == 0
@@ -969,7 +1053,14 @@ pub fn call_variants(
                 filters.push(of);
             }
         }
-        if strand_p < cfg.strand_bias_p && alt_fwd.min(alt_rev) == 0 && alt_cnt >= 5 {
+        if (strand_p < cfg.strand_bias_p && alt_fwd.min(alt_rev) == 0 && alt_cnt >= 5)
+            || (cfg.mode != CallingMode::Germline
+                && hotspot_flags == 0
+                && vaf < 0.08
+                && alt_cnt >= 4
+                && alt_fwd.min(alt_rev) == 0
+                && strand_p < 0.05)
+        {
             filters.push("STRAND_BIAS");
         }
         if !use_asm && alt_cnt >= 4 && (near_end_cnt as f64 / alt_cnt as f64) >= cfg.max_near_end_frac {
@@ -1213,14 +1304,10 @@ fn lookup_annotations(
         return (0.0, ".".to_owned(), 0, false, false);
     };
 
-    let mut gnomad_af = 0.0f64;
-    if ref_a.len() == 1 && alt_a.len() == 1 {
-        for r in a.find_gnomad(ann_cid, pos) {
-            if r.ref_base() == ref_a[0] && r.alt_base() == alt_a[0] {
-                gnomad_af = gnomad_af.max(r.af_popmax as f64);
-            }
-        }
-    }
+    let gnomad_af = a
+        .find_gnomad_variant_af(ann_cid, pos, ref_a, alt_a)
+        .map(f64::from)
+        .unwrap_or(0.0);
 
     let mut hotspot_label = ".".to_owned();
     let mut hotspot_flags = 0u32;
@@ -1468,5 +1555,252 @@ mod tests {
         let eps12 = repeat_stutter_error_rate(12, false, 0);
         let q_stut = compute_repeat_stutter_qual(34, 6, eps12);
         assert!(q_stut < 10.0, "Stutter in 12-bp HP should fail, got Q={q_stut:.1}");
+    }
+
+    #[test]
+    fn test_calibrated_homopolymer_het_retained_vs_stutter_filtered() {
+        use crate::active_region::AssembledVariant;
+        use crate::index::{build_index_from_memory, IndexBuildConfig, MmapIndex, TargetIntervalInput};
+        use crate::pileup::{ProfileResult, StreamQcStats};
+        use crate::microbial::MicrobialAccum;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Reference with an 9-bp A-homopolymer at 1-based pos 1051..=1059 (anchor T at 1050)
+        // and a 12-bp A-homopolymer at 1-based pos 1251..=1262 (anchor T at 1250)
+        let mut chr1 = vec![b'G'; 2500];
+        for (i, b) in chr1.iter_mut().enumerate() {
+            *b = b"ACGT"[(i * 7 + 3) & 3];
+        }
+        chr1[1049] = b'T';
+        chr1[1050..1059].fill(b'A');
+        chr1[1059] = b'C';
+        chr1[1249] = b'T';
+        chr1[1250..1262].fill(b'A');
+        chr1[1262] = b'G';
+
+        let sidx = dir.path().join("hp_cal.sidx");
+        build_index_from_memory(
+            &[("chr1".into(), chr1)],
+            &[TargetIntervalInput {
+                chrom: "chr1".into(),
+                start_1based: 1000,
+                end_1based: 1400,
+                gene_name: "HPG".into(),
+            }],
+            &sidx,
+            &IndexBuildConfig {
+                minimizer_k: 17,
+                enable_decoys: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&sidx).unwrap();
+        let total_padded = idx.header().total_padded_bp as usize;
+        let depth = vec![40u16; total_padded];
+
+        let prof = ProfileResult {
+            target_depth: depth,
+            depth_overflow: FxHashMap::default(),
+            alt_obs: FxHashMap::default(),
+            bg_tiles: vec![BgTileCounts { fwd: 20, rev: 20, f1r2: 20, f2r1: 20 }; 64],
+            bg_tile_offsets: vec![0],
+            target_read_counts: vec![100],
+            target_base_counts: vec![40_000],
+            assembled_variants: vec![
+                // True germline het 1-bp del with mild capture ref-bias (25% VAF = 10/40, bidir, strong diploid_qual)
+                AssembledVariant {
+                    chrom_id: 0,
+                    target_id: 0,
+                    pos: 1050,
+                    ref_allele: b"TA".to_vec(),
+                    alt_allele: b"T".to_vec(),
+                    alt_count: 10,
+                    ref_count_local: 30,
+                    alt_fwd: 5,
+                    alt_rev: 5,
+                    alt_f1r2: 5,
+                    alt_f2r1: 5,
+                    bq_sum: 350,
+                    mapq_sum: 600,
+                    haplotype_lod: 40.0,
+                    is_itd: false,
+                    diploid_gt_code: 1,
+                    diploid_gq: 35,
+                    diploid_qual: 45.0,
+                },
+                // Low-VAF unilateral PCR stutter artifact (15% VAF = 6/40, single-strand)
+                AssembledVariant {
+                    chrom_id: 0,
+                    target_id: 0,
+                    pos: 1250,
+                    ref_allele: b"TA".to_vec(),
+                    alt_allele: b"T".to_vec(),
+                    alt_count: 6,
+                    ref_count_local: 34,
+                    alt_fwd: 6,
+                    alt_rev: 0,
+                    alt_f1r2: 6,
+                    alt_f2r1: 0,
+                    bq_sum: 180,
+                    mapq_sum: 360,
+                    haplotype_lod: 12.0,
+                    is_itd: false,
+                    diploid_gt_code: 1,
+                    diploid_gq: 8,
+                    diploid_qual: 10.0,
+                },
+            ],
+            indel_hints: FxHashMap::default(),
+            tracked_sites: FxHashMap::default(),
+            builtin_fp_counts: Vec::new(),
+            msi_counts: Vec::new(),
+            microbial_accum: MicrobialAccum::new(0),
+            qc: StreamQcStats::default(),
+            active_haplotypes: Vec::new(),
+        };
+
+        let calls = call_variants(&idx, &prof, None, None, None, &VariantCallConfig::for_mode(CallingMode::Germline));
+        let real_het = calls.iter().find(|c| c.pos == 1050).expect("missing true ref-biased het");
+        assert!(real_het.is_pass(), "True bidirectional 25% VAF het indel must PASS, got {:?}", real_het.filters);
+
+        if let Some(stut) = calls.iter().find(|c| c.pos == 1250) {
+            assert!(
+                stut.filters.contains(&"HOMOPOLYMER_INDEL") || !stut.is_pass(),
+                "Unilateral 15% VAF homopolymer stutter must NOT PASS: {:?}",
+                stut.filters
+            );
+        }
+    }
+
+    #[test]
+    fn test_large_indel_mapq_and_long_str_stutter_filtering() {
+        use crate::active_region::AssembledVariant;
+        use crate::index::{build_index_from_memory, IndexBuildConfig, MmapIndex, TargetIntervalInput};
+        use crate::pileup::{BgTileCounts, ProfileResult, StreamQcStats};
+        use genomics_qc::microbial::MicrobialAccum;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sidx = dir.path().join("ref.sidx");
+
+        // Non-repetitive prefix + 36 bp unique sequence at 1050 + 36 bp (CA)_18 STR at 1250
+        let mut seq = Vec::with_capacity(2000);
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for _ in 0..2000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seq.push(b"ACGT"[((state >> 60) & 3) as usize]);
+        }
+        seq[1250] = b'G';
+        for i in 0..18 {
+            seq[1251 + 2 * i] = b'C';
+            seq[1252 + 2 * i] = b'A';
+        }
+        // 1-based pos 1051 => index 1050; 36 bp unique del with MQ=31.6 (soft-clipped > KS_BAND)
+        let del36_ref = seq[1050..1087].to_vec();
+        let del36_alt = vec![seq[1050]];
+        // 1-based pos 1251 => index 1250; 32 bp (CA)_16 STR deletion (>24 bp, <=60 bp!) at 4/25
+        let str32_ref = seq[1250..1283].to_vec();
+        let str32_alt = vec![seq[1250]];
+
+        build_index_from_memory(
+            &[("chr1".into(), seq)],
+            &[TargetIntervalInput {
+                chrom: "chr1".into(),
+                start_1based: 1000,
+                end_1based: 1500,
+                gene_name: "GENE1".into(),
+            }],
+            &sidx,
+            &IndexBuildConfig {
+                minimizer_k: 17,
+                target_pad_bp: 100,
+                enable_decoys: false,
+                ..IndexBuildConfig::default()
+            },
+        )
+        .unwrap();
+        let idx = MmapIndex::open(&sidx).unwrap();
+        let total_padded = idx.header().total_padded_bp as usize;
+        let depth = vec![25u16; total_padded];
+
+        let prof = ProfileResult {
+            target_depth: depth,
+            depth_overflow: FxHashMap::default(),
+            alt_obs: FxHashMap::default(),
+            bg_tiles: vec![BgTileCounts { fwd: 12, rev: 13, f1r2: 12, f2r1: 13 }; 64],
+            bg_tile_offsets: vec![0],
+            target_read_counts: vec![100],
+            target_base_counts: vec![25_000],
+            assembled_variants: vec![
+                AssembledVariant {
+                    chrom_id: 0,
+                    target_id: 0,
+                    pos: 1051,
+                    ref_allele: del36_ref,
+                    alt_allele: del36_alt,
+                    alt_count: 5,
+                    ref_count_local: 20,
+                    alt_fwd: 3,
+                    alt_rev: 2,
+                    alt_f1r2: 3,
+                    alt_f2r1: 2,
+                    bq_sum: 185,
+                    mapq_sum: 158, // mean_mapq = 31.6 (>=30.0)
+                    haplotype_lod: 60.0,
+                    is_itd: false,
+                    diploid_gt_code: 1,
+                    diploid_gq: 60,
+                    diploid_qual: 120.0,
+                },
+                AssembledVariant {
+                    chrom_id: 0,
+                    target_id: 0,
+                    pos: 1251,
+                    ref_allele: str32_ref,
+                    alt_allele: str32_alt,
+                    alt_count: 4,
+                    ref_count_local: 21,
+                    alt_fwd: 2,
+                    alt_rev: 2,
+                    alt_f1r2: 2,
+                    alt_f2r1: 2,
+                    bq_sum: 148,
+                    mapq_sum: 204, // mean_mapq = 51.0
+                    haplotype_lod: 30.0,
+                    is_itd: false,
+                    diploid_gt_code: 1,
+                    diploid_gq: 30,
+                    diploid_qual: 80.0,
+                },
+            ],
+            indel_hints: FxHashMap::default(),
+            tracked_sites: FxHashMap::default(),
+            builtin_fp_counts: Vec::new(),
+            msi_counts: Vec::new(),
+            microbial_accum: MicrobialAccum::new(0),
+            qc: StreamQcStats::default(),
+            active_haplotypes: Vec::new(),
+        };
+
+        let calls = call_variants(
+            &idx,
+            &prof,
+            None,
+            None,
+            None,
+            &VariantCallConfig::for_mode(CallingMode::PairedSomatic),
+        );
+        let del36 = calls.iter().find(|c| c.pos == 1051).expect("missing 36 bp del");
+        assert!(
+            del36.is_pass(),
+            "Unique 36 bp del with MQ=31.6 and strong QUAL must PASS, got {:?}",
+            del36.filters
+        );
+        let str32 = calls.iter().find(|c| c.pos == 1251).expect("missing 32 bp STR del");
+        assert!(
+            str32.filters.contains(&"HOMOPOLYMER_INDEL"),
+            "32 bp (CA)_16 STR deletion at 16% somatic VAF must be tagged HOMOPOLYMER_INDEL, got {:?}",
+            str32.filters
+        );
     }
 }

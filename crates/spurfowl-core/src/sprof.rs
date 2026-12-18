@@ -22,7 +22,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const SPROF_MAGIC: [u8; 8] = *b"SPURPR02";
-pub const SPROF_VERSION: u32 = 3;
+pub const SPROF_VERSION: u32 = 4;
 
 pub const SPROF_FLAG_KEPT_SINGLETONS: u32 = 1 << 0;
 pub const SPROF_FLAG_HAS_SANN: u32 = 1 << 1;
@@ -104,6 +104,10 @@ impl<W: Write> CrcWriter<W> {
         self.write_all_crc(&v.to_le_bytes())
     }
 
+    fn write_f32(&mut self, v: f32) -> Result<()> {
+        self.write_all_crc(&v.to_le_bytes())
+    }
+
     fn write_f64(&mut self, v: f64) -> Result<()> {
         self.write_all_crc(&v.to_le_bytes())
     }
@@ -168,6 +172,12 @@ impl<R: Read> CrcReader<R> {
         let mut b = [0u8; 8];
         self.read_exact_crc(&mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_f32(&mut self) -> Result<f32> {
+        let mut b = [0u8; 4];
+        self.read_exact_crc(&mut b)?;
+        Ok(f32::from_le_bytes(b))
     }
 
     fn read_f64(&mut self) -> Result<f64> {
@@ -315,6 +325,9 @@ pub fn write_sprof_with_meta(
         w.write_u64(av.mapq_sum)?;
         w.write_f64(av.haplotype_lod)?;
         w.write_u8(av.is_itd as u8)?;
+        w.write_u8(av.diploid_gt_code)?;
+        w.write_u16(av.diploid_gq)?;
+        w.write_f32(av.diploid_qual)?;
     }
 
     // 7. Indel hints (sorted!)
@@ -436,7 +449,7 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
         ));
     }
     let ver = r.read_u32()?;
-    if ver != 2 && ver != SPROF_VERSION {
+    if !(2..=SPROF_VERSION).contains(&ver) {
         return Err(SpurfowlError::InvalidDb(format!(
             "unsupported .sprof version {ver}"
         )));
@@ -604,6 +617,19 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
         let mapq_sum = r.read_u64()?;
         let haplotype_lod = r.read_f64()?;
         let is_itd = r.read_u8()? != 0;
+        let (diploid_gt_code, diploid_gq, diploid_qual) = if ver >= 4 {
+            let gt_code = r.read_u8()?;
+            let gq = r.read_u16()?;
+            let dq = r.read_f32()?;
+            if !dq.is_finite() {
+                return Err(SpurfowlError::InvalidDb(
+                    "assembled variant has non-finite diploid_qual".into(),
+                ));
+            }
+            (gt_code, gq, dq)
+        } else {
+            (0, 0, 0.0)
+        };
         if chrom_id >= num_chroms || (target_id as usize) >= num_targets {
             return Err(SpurfowlError::InvalidDb("assembled variant chrom/target out of bounds".into()));
         }
@@ -626,6 +652,9 @@ pub fn read_sprof_with_meta(path: &Path, idx: &MmapIndex) -> Result<(ProfileResu
             mapq_sum,
             haplotype_lod,
             is_itd,
+            diploid_gt_code,
+            diploid_gq,
+            diploid_qual,
         });
     }
 
