@@ -987,7 +987,7 @@ fn test_phase3_sprof_roundtrip_and_mismatch_rejection() {
 }
 
 #[test]
-fn test_phase3_purity_aware_cnv_40pct_and_verifybamid_and_2line_mixture_and_microbial_distinct() {
+fn test_phase3_purity_aware_cnv_40pct_and_ref_free_contam_and_2line_mixture_and_microbial_distinct() {
     use rustc_hash::FxHashMap;
     use spurfowl_core::biomarkers::{compute_msi, estimate_contamination};
     use spurfowl_core::cnv::{call_cnv_and_purity_full, CnvState};

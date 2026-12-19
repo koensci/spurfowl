@@ -11,7 +11,7 @@ pub use genomics_qc::fastq_qc::{
 };
 pub use genomics_qc::fingerprint::{
     authenticate_sample, builtin_depmap_panel, compute_cohort_pairwise_kinship,
-    compute_cohort_pairwise_kinship_with_min_sites, estimate_verifybamid_contam,
+    compute_cohort_pairwise_kinship_with_min_sites, estimate_ref_free_contam,
     read_fp_sites_tsv_gz, write_fp_sites_tsv_gz, write_fpdb, write_kinship_tsv as qc_write_kinship_tsv,
     AssayProfile, CellLineInfo, CellLineMatch, FingerprintConfig, FingerprintPanel,
     FingerprintStatus, FpSnpMeta, InMemoryFingerprintPanel, MixtureCall, MmapFpdb, OwnedCellLine,
@@ -227,7 +227,8 @@ pub fn fingerprint_dna_sample(
 }
 
 /// Authenticate a profiled DNA sample against the embedded built-in GRCh38 DepMap/CCLE panel
-/// (`180` FP SNPs × `1,057` cell lines) via `genomics_qc::fingerprint::builtin_depmap_panel()`.
+/// (`2,000` FP SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines)
+/// via `genomics_qc::fingerprint::builtin_depmap_panel()`.
 pub fn fingerprint_dna_sample_builtin(
     profile: &ProfileResult,
     min_dp: u32,
